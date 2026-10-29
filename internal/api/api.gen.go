@@ -55,6 +55,11 @@ type PostAdminPartnersIdSuspendJSONBody struct {
 	Reason *string `json:"reason,omitempty"`
 }
 
+// PostAuthForgotPasswordJSONBody defines parameters for PostAuthForgotPassword.
+type PostAuthForgotPasswordJSONBody struct {
+	Email string `json:"email"`
+}
+
 // PostAuthLoginJSONBody defines parameters for PostAuthLogin.
 type PostAuthLoginJSONBody struct {
 	Email    *string `json:"email,omitempty"`
@@ -63,6 +68,13 @@ type PostAuthLoginJSONBody struct {
 
 // PatchAuthProfileJSONBody defines parameters for PatchAuthProfile.
 type PatchAuthProfileJSONBody = map[string]interface{}
+
+// PostAuthResetPasswordJSONBody defines parameters for PostAuthResetPassword.
+type PostAuthResetPasswordJSONBody struct {
+	Email       string `json:"email"`
+	NewPassword string `json:"new_password"`
+	Otp         string `json:"otp"`
+}
 
 // PostAuthSendOtpJSONBody defines parameters for PostAuthSendOtp.
 type PostAuthSendOtpJSONBody struct {
@@ -143,11 +155,17 @@ type PostAdminOnboardingLeadsIdNotifyJSONRequestBody PostAdminOnboardingLeadsIdN
 // PostAdminPartnersIdSuspendJSONRequestBody defines body for PostAdminPartnersIdSuspend for application/json ContentType.
 type PostAdminPartnersIdSuspendJSONRequestBody PostAdminPartnersIdSuspendJSONBody
 
+// PostAuthForgotPasswordJSONRequestBody defines body for PostAuthForgotPassword for application/json ContentType.
+type PostAuthForgotPasswordJSONRequestBody PostAuthForgotPasswordJSONBody
+
 // PostAuthLoginJSONRequestBody defines body for PostAuthLogin for application/json ContentType.
 type PostAuthLoginJSONRequestBody PostAuthLoginJSONBody
 
 // PatchAuthProfileJSONRequestBody defines body for PatchAuthProfile for application/json ContentType.
 type PatchAuthProfileJSONRequestBody = PatchAuthProfileJSONBody
+
+// PostAuthResetPasswordJSONRequestBody defines body for PostAuthResetPassword for application/json ContentType.
+type PostAuthResetPasswordJSONRequestBody PostAuthResetPasswordJSONBody
 
 // PostAuthSendOtpJSONRequestBody defines body for PostAuthSendOtp for application/json ContentType.
 type PostAuthSendOtpJSONRequestBody PostAuthSendOtpJSONBody
@@ -211,6 +229,9 @@ type ServerInterface interface {
 
 	// (GET /admin/reports/kpis)
 	GetAdminReportsKpis(c *fiber.Ctx) error
+	// Email a password-reset code
+	// (POST /auth/forgot-password)
+	PostAuthForgotPassword(c *fiber.Ctx) error
 
 	// (POST /auth/login)
 	PostAuthLogin(c *fiber.Ctx) error
@@ -220,6 +241,9 @@ type ServerInterface interface {
 
 	// (PATCH /auth/profile)
 	PatchAuthProfile(c *fiber.Ctx) error
+	// Set a new password using an emailed reset code
+	// (POST /auth/reset-password)
+	PostAuthResetPassword(c *fiber.Ctx) error
 
 	// (POST /auth/send-otp)
 	PostAuthSendOtp(c *fiber.Ctx) error
@@ -458,6 +482,14 @@ func (siw *ServerInterfaceWrapper) GetAdminReportsKpis(c *fiber.Ctx) error {
 	return siw.Handler.GetAdminReportsKpis(c)
 }
 
+// PostAuthForgotPassword operation middleware
+func (siw *ServerInterfaceWrapper) PostAuthForgotPassword(c *fiber.Ctx) error {
+
+	c.Context().SetUserValue(BearerAuthScopes, []string{})
+
+	return siw.Handler.PostAuthForgotPassword(c)
+}
+
 // PostAuthLogin operation middleware
 func (siw *ServerInterfaceWrapper) PostAuthLogin(c *fiber.Ctx) error {
 
@@ -480,6 +512,14 @@ func (siw *ServerInterfaceWrapper) PatchAuthProfile(c *fiber.Ctx) error {
 	c.Context().SetUserValue(BearerAuthScopes, []string{})
 
 	return siw.Handler.PatchAuthProfile(c)
+}
+
+// PostAuthResetPassword operation middleware
+func (siw *ServerInterfaceWrapper) PostAuthResetPassword(c *fiber.Ctx) error {
+
+	c.Context().SetUserValue(BearerAuthScopes, []string{})
+
+	return siw.Handler.PostAuthResetPassword(c)
 }
 
 // PostAuthSendOtp operation middleware
@@ -852,11 +892,15 @@ func RegisterHandlersWithOptions(router fiber.Router, si ServerInterface, option
 
 	router.Get(options.BaseURL+"/admin/reports/kpis", wrapper.GetAdminReportsKpis)
 
+	router.Post(options.BaseURL+"/auth/forgot-password", wrapper.PostAuthForgotPassword)
+
 	router.Post(options.BaseURL+"/auth/login", wrapper.PostAuthLogin)
 
 	router.Get(options.BaseURL+"/auth/me", wrapper.GetAuthMe)
 
 	router.Patch(options.BaseURL+"/auth/profile", wrapper.PatchAuthProfile)
+
+	router.Post(options.BaseURL+"/auth/reset-password", wrapper.PostAuthResetPassword)
 
 	router.Post(options.BaseURL+"/auth/send-otp", wrapper.PostAuthSendOtp)
 

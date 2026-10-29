@@ -13,8 +13,10 @@ import (
 	"dailzo/payments"
 	"dailzo/pkg/i18n"
 	"dailzo/pkg/response"
+	"dailzo/pkg/storage"
 	"dailzo/repository"
 	"dailzo/routes"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -106,6 +108,18 @@ func main() {
 	registrationRepo := repository.NewRegistrationRepository(db.DB)
 	marketingController := controllers.NewMarketingController(marketingRepo, registrationRepo)
 	registrationController := controllers.NewRegistrationController(registrationRepo)
+
+	// Object storage is optional at startup: without S3_* the server still
+	// runs and POST /uploads answers 503.
+	store, err := storage.New(cfg.Storage())
+	if err != nil {
+		if !errors.Is(err, storage.ErrNotConfigured) {
+			log.Fatal().Err(err).Msg("object storage misconfigured")
+		}
+		log.Warn().Msg("object storage not configured — file uploads disabled")
+		store = nil
+	}
+	uploadController := controllers.NewUploadController(store)
 	storefrontRepo := repository.NewStorefrontRepository(db.DB)
 	// Fees and VAT are a server-owned policy an admin edits, not constants in
 	// the mobile apps.
@@ -140,7 +154,7 @@ func main() {
 	apiServer := server.NewServer(
 		userRepo, orderRepo, foodProductRepo,
 		deliveryRepo, deliveryVendorRepo, groceryRepo, adminRepo, otpRepo,
-		hub,
+		hub, store,
 	)
 
 	// ─── Payment background jobs (docs/PAYMENTS_REDESIGN.md) ────────────
@@ -268,11 +282,13 @@ func main() {
 	// Auth endpoints must be reachable without a token; everything else on
 	// v1 goes through JWT.
 	publicV1Paths := map[string]bool{
-		"/api/v1/auth/login":         true,
-		"/api/v1/auth/signup":        true,
-		"/api/v1/auth/send-otp":      true,
-		"/api/v1/auth/verify-otp":    true,
-		"/api/v1/is-user-registered": true,
+		"/api/v1/auth/login":           true,
+		"/api/v1/auth/signup":          true,
+		"/api/v1/auth/send-otp":        true,
+		"/api/v1/auth/verify-otp":      true,
+		"/api/v1/auth/forgot-password": true,
+		"/api/v1/auth/reset-password":  true,
+		"/api/v1/is-user-registered":   true,
 	}
 	jwtHandler := middleware.JWTMiddleware()
 	v1Auth := func(c *fiber.Ctx) error {
@@ -513,6 +529,7 @@ func main() {
 
 	// Restaurant registration flow used by the Partner app.
 	// Unified vendor onboarding (restaurant/grocery/delivery) — JWT-scoped.
+	v1.Post("/uploads", jwtHandler, uploadController.Upload)
 	v1.Post("/vendor/register", jwtHandler, registrationController.RegisterVendor)
 	v1.Get("/vendor/registration", jwtHandler, registrationController.GetVendorRegistration)
 	// All of these previously had no auth at all — any caller could read or

@@ -316,6 +316,25 @@ func (r *UserRepository) UpdateProfileFields(ctx context.Context, user models.Us
 	return err
 }
 
+// UpdatePassword bcrypts and stores a new password for the user, leaving
+// every other column alone.
+func (r *UserRepository) UpdatePassword(ctx context.Context, userID, newPassword string) error {
+	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(newPassword), 12)
+	if err != nil {
+		return fmt.Errorf("hash password: %w", err)
+	}
+	tag, err := r.db.Exec(ctx,
+		`UPDATE users SET password = $1, last_updated_on = $2 WHERE id = $3`,
+		string(hashedPassword), time.Now(), userID)
+	if err != nil {
+		return fmt.Errorf("update password: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return errors.New("user not found")
+	}
+	return nil
+}
+
 // SetFCMToken records the caller's current device push token, overwriting
 // whatever was there (a user only ever has one active device token at a time
 // in this simple model — multi-device would need its own table).

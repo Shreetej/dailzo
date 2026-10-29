@@ -36,7 +36,8 @@ func (c *RegistrationController) RegisterVendor(ctx *fiber.Ctx) error {
 		userType = "vendor"
 	}
 	if err := c.repo.SaveVendorRegistration(ctx.Context(), userID, userType, payload); err != nil {
-		if errors.Is(err, repository.ErrInviteCodeRequired) || errors.Is(err, repository.ErrInvalidInviteCode) {
+		if errors.Is(err, repository.ErrInviteCodeRequired) || errors.Is(err, repository.ErrInvalidInviteCode) ||
+			errors.Is(err, repository.ErrInvalidKYCDocument) {
 			return response.BadRequest(ctx, err.Error())
 		}
 		return response.InternalError(ctx, "could not save registration")

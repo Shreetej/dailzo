@@ -1,6 +1,7 @@
 package config
 
 import (
+	"dailzo/pkg/storage"
 	"fmt"
 	"log"
 	"net/url"
@@ -31,6 +32,23 @@ type Config struct {
 	SmtpPort     string
 	SmtpEmail    string
 	smtpPassword string
+	S3Endpoint   string
+	S3AccessKey  string
+	s3SecretKey  string
+	S3Bucket     string
+	S3UseSSL     bool
+}
+
+// Storage returns the object-storage settings; the secret key stays
+// unexported so the Config can't leak it through a %+v log line.
+func (c Config) Storage() storage.Config {
+	return storage.Config{
+		Endpoint:  c.S3Endpoint,
+		AccessKey: c.S3AccessKey,
+		SecretKey: c.s3SecretKey,
+		Bucket:    c.S3Bucket,
+		UseSSL:    c.S3UseSSL,
+	}
 }
 
 var (
@@ -84,6 +102,11 @@ func LoadConfig() Config {
 			SmtpPort:     getEnv("SMTP_PORT", "587"),
 			SmtpEmail:    getEnv("SMTP_EMAIL", ""),
 			smtpPassword: getEnv("SMTP_PASSWORD", ""),
+			S3Endpoint:   getEnv("S3_ENDPOINT", ""),
+			S3AccessKey:  getEnv("S3_ACCESS_KEY", ""),
+			s3SecretKey:  getEnv("S3_SECRET_KEY", ""),
+			S3Bucket:     getEnv("S3_BUCKET", ""),
+			S3UseSSL:     getEnv("S3_USE_SSL", "true") != "false",
 		}
 	})
 	return loaded

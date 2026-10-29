@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // testDB connects using the same config the running server uses (DB_HOST /
@@ -127,5 +128,57 @@ func TestVerifyOTP_AcceptsCorrectCode(t *testing.T) {
 	valid, err = r.VerifyOTP(ctx, userID, otp.OTPCode)
 	if err == nil && valid {
 		t.Fatal("VerifyOTP: an already-used OTP verified a second time")
+	}
+}
+
+func TestPasswordResetOTP_IsolatedFromLoginOTP(t *testing.T) {
+	pool := testDB(t)
+	r := NewOTPRepository(pool)
+	userID := seedTestUser(t, pool)
+	ctx := context.Background()
+
+	reset, err := r.CreateOTP(ctx, userID, OTPTypePasswordReset)
+	if err != nil {
+		t.Fatalf("CreateOTP(reset): %v", err)
+	}
+	// A reset code must not log anyone in via /auth/verify-otp.
+	if ok, _ := r.VerifyOTP(ctx, userID, reset.OTPCode); ok {
+		t.Fatal("VerifyOTP accepted a password-reset code")
+	}
+
+	login, err := r.CreateOTP(ctx, userID, "email")
+	if err != nil {
+		t.Fatalf("CreateOTP(login): %v", err)
+	}
+	// ...and a login code must not reset a password.
+	if ok, _ := r.VerifyPasswordResetOTP(ctx, userID, login.OTPCode); ok {
+		t.Fatal("VerifyPasswordResetOTP accepted a login code")
+	}
+
+	ok, err := r.VerifyPasswordResetOTP(ctx, userID, reset.OTPCode)
+	if err != nil || !ok {
+		t.Fatalf("VerifyPasswordResetOTP(reset code) = %v, %v; want true, nil", ok, err)
+	}
+	// Single use.
+	if ok, _ := r.VerifyPasswordResetOTP(ctx, userID, reset.OTPCode); ok {
+		t.Fatal("password-reset code was accepted twice")
+	}
+}
+
+func TestUpdatePassword_StoresBcryptOfNewPassword(t *testing.T) {
+	pool := testDB(t)
+	users := NewUserRepository(pool)
+	userID := seedTestUser(t, pool)
+	ctx := context.Background()
+
+	if err := users.UpdatePassword(ctx, userID, "n3w-Passw0rd"); err != nil {
+		t.Fatalf("UpdatePassword: %v", err)
+	}
+	var hash string
+	if err := pool.QueryRow(ctx, `SELECT password FROM users WHERE id = $1`, userID).Scan(&hash); err != nil {
+		t.Fatalf("read back password: %v", err)
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte("n3w-Passw0rd")); err != nil {
+		t.Fatalf("stored hash doesn't match new password: %v", err)
 	}
 }

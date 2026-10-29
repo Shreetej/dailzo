@@ -112,8 +112,8 @@ func (r *DeliveryVendorRepository) GetProfileByInviteCode(ctx context.Context, c
 func (r *DeliveryVendorRepository) queryRidersByCondition(ctx context.Context, vendorUserID, extraWhere string) ([]models.DeliveryProfile, error) {
 	query := `
 		SELECT dp.id, dp.user_id, dp.name, dp.phone, dp.city, dp.vehicle_type,
-			dp.vehicle_number, dp.license_number, dp.kyc_status, dp.rating,
-			dp.total_trips, dp.is_online, dp.vendor_id, dp.is_active,
+			dp.vehicle_number, dp.license_number, dp.kyc_status, dp.kyc_documents::text,
+			dp.rating, dp.total_trips, dp.is_online, dp.vendor_id, dp.is_active,
 			dp.created_on, dp.last_updated_on
 		FROM delivery_profiles dp
 		JOIN delivery_vendor_profiles dv ON dp.vendor_id = dv.id
@@ -131,8 +131,8 @@ func (r *DeliveryVendorRepository) queryRidersByCondition(ctx context.Context, v
 		var p models.DeliveryProfile
 		if err := rows.Scan(
 			&p.ID, &p.UserID, &p.Name, &p.Phone, &p.City, &p.VehicleType,
-			&p.VehicleNumber, &p.LicenseNumber, &p.KYCStatus, &p.Rating,
-			&p.TotalTrips, &p.IsOnline, &p.VendorID, &p.IsActive,
+			&p.VehicleNumber, &p.LicenseNumber, &p.KYCStatus, &p.KYCDocuments,
+			&p.Rating, &p.TotalTrips, &p.IsOnline, &p.VendorID, &p.IsActive,
 			&p.CreatedOn, &p.LastUpdatedOn,
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan rider: %w", err)

@@ -4,31 +4,35 @@ import "time"
 
 // DeliveryProfile represents a delivery partner profile
 type DeliveryProfile struct {
-	ID                 string     `json:"id"`
-	UserID             string     `json:"user_id"`
-	Name               string     `json:"name"`
-	Phone              string     `json:"phone"`
-	City               string     `json:"city"`
-	VehicleType        string     `json:"vehicle_type,omitempty"`
-	VehicleNumber      string     `json:"vehicle_number,omitempty"`
-	LicenseNumber      string     `json:"license_number,omitempty"`
-	KYCStatus          string     `json:"kyc_status"`
-	KYCDocuments       *string    `json:"kyc_documents,omitempty"` // JSON string
-	Rating             float64    `json:"rating"`
-	TotalTrips         int        `json:"total_trips"`
-	IsOnline           bool       `json:"is_online"`
-	CurrentLat         *float64   `json:"current_lat,omitempty"`
-	CurrentLng         *float64   `json:"current_lng,omitempty"`
-	LastLocationUpdate *time.Time `json:"last_location_update,omitempty"`
+	ID            string  `json:"id"`
+	UserID        string  `json:"user_id"`
+	Name          string  `json:"name"`
+	Phone         string  `json:"phone"`
+	City          string  `json:"city"`
+	VehicleType   string  `json:"vehicle_type,omitempty"`
+	VehicleNumber string  `json:"vehicle_number,omitempty"`
+	LicenseNumber string  `json:"license_number,omitempty"`
+	KYCStatus     string  `json:"kyc_status"`
+	KYCDocuments  *string `json:"kyc_documents,omitempty"` // JSON string
+	// KYCDocumentURLs maps each document name to a short-lived signed URL
+	// for the stored file; filled in by handlers that show documents to a
+	// reviewer, never persisted.
+	KYCDocumentURLs    map[string]string `json:"kyc_document_urls,omitempty"`
+	Rating             float64           `json:"rating"`
+	TotalTrips         int               `json:"total_trips"`
+	IsOnline           bool              `json:"is_online"`
+	CurrentLat         *float64          `json:"current_lat,omitempty"`
+	CurrentLng         *float64          `json:"current_lng,omitempty"`
+	LastLocationUpdate *time.Time        `json:"last_location_update,omitempty"`
 	// NOTE: no WorkingHours field — delivery_profiles has no such column
 	// (that belongs to grocery_profiles). It used to be declared here and
 	// selected by both profile queries, which broke every read of this table.
-	VendorID           *string    `json:"vendor_id,omitempty"` // the fleet/agency this rider registered under, if any
-	IsActive           bool       `json:"is_active"`           // approved by their fleet (or platform) — distinct from IsOnline (currently on shift)
-	CreatedOn          time.Time  `json:"created_on"`
-	LastUpdatedOn      time.Time  `json:"last_updated_on"`
-	CreatedBy          *string    `json:"created_by,omitempty"`
-	LastModifiedBy     *string    `json:"last_modified_by,omitempty"`
+	VendorID       *string   `json:"vendor_id,omitempty"` // the fleet/agency this rider registered under, if any
+	IsActive       bool      `json:"is_active"`           // approved by their fleet (or platform) — distinct from IsOnline (currently on shift)
+	CreatedOn      time.Time `json:"created_on"`
+	LastUpdatedOn  time.Time `json:"last_updated_on"`
+	CreatedBy      *string   `json:"created_by,omitempty"`
+	LastModifiedBy *string   `json:"last_modified_by,omitempty"`
 }
 
 // DeliveryProfileCreate is used for onboarding
@@ -102,17 +106,17 @@ type DeliveryTraceEvent struct {
 
 // DeliveryShift represents an available work shift
 type DeliveryShift struct {
-	ID                   string    `json:"id"`
-	Name                 string    `json:"name"`
-	Zone                 string    `json:"zone,omitempty"`
-	StartTime            string    `json:"start_time"` // HH:MM format
-	EndTime              string    `json:"end_time"`   // HH:MM format
-	MaxPartners          int       `json:"max_partners"`
-	IncentiveMultiplier  float64   `json:"incentive_multiplier"`
-	IsActive             bool      `json:"is_active"`
-	CurrentBookings      int       `json:"current_bookings,omitempty"` // Computed field
-	AvailableSlots       int       `json:"available_slots,omitempty"`  // Computed field
-	CreatedOn            time.Time `json:"created_on,omitempty"`
+	ID                  string    `json:"id"`
+	Name                string    `json:"name"`
+	Zone                string    `json:"zone,omitempty"`
+	StartTime           string    `json:"start_time"` // HH:MM format
+	EndTime             string    `json:"end_time"`   // HH:MM format
+	MaxPartners         int       `json:"max_partners"`
+	IncentiveMultiplier float64   `json:"incentive_multiplier"`
+	IsActive            bool      `json:"is_active"`
+	CurrentBookings     int       `json:"current_bookings,omitempty"` // Computed field
+	AvailableSlots      int       `json:"available_slots,omitempty"`  // Computed field
+	CreatedOn           time.Time `json:"created_on,omitempty"`
 }
 
 // DeliveryShiftBooking represents a partner's shift reservation
@@ -128,17 +132,17 @@ type DeliveryShiftBooking struct {
 
 // DeliveryKpi represents daily KPIs for a delivery partner
 type DeliveryKpi struct {
-	ID                  string    `json:"id,omitempty"`
-	DeliveryPersonID    string    `json:"delivery_person_id,omitempty"`
-	Date                string    `json:"date,omitempty"`
-	TodayEarnings       float64   `json:"today_earnings"`
-	CompletedTrips      int       `json:"completed_trips"`
-	OnlineMinutes       int       `json:"online_minutes"`
-	OnlineHours         string    `json:"online_hours,omitempty"` // Formatted string like "4h 30m"
-	AcceptanceRatePct   float64   `json:"acceptance_rate_pct"`
-	OnTimeRate          float64   `json:"on_time_rate,omitempty"`
-	AvgDeliveryTimeMins int       `json:"avg_delivery_time_mins,omitempty"`
-	TotalDistanceKm     float64   `json:"total_distance_km,omitempty"`
+	ID                  string  `json:"id,omitempty"`
+	DeliveryPersonID    string  `json:"delivery_person_id,omitempty"`
+	Date                string  `json:"date,omitempty"`
+	TodayEarnings       float64 `json:"today_earnings"`
+	CompletedTrips      int     `json:"completed_trips"`
+	OnlineMinutes       int     `json:"online_minutes"`
+	OnlineHours         string  `json:"online_hours,omitempty"` // Formatted string like "4h 30m"
+	AcceptanceRatePct   float64 `json:"acceptance_rate_pct"`
+	OnTimeRate          float64 `json:"on_time_rate,omitempty"`
+	AvgDeliveryTimeMins int     `json:"avg_delivery_time_mins,omitempty"`
+	TotalDistanceKm     float64 `json:"total_distance_km,omitempty"`
 }
 
 // DeliverySlaKpi represents SLA-related KPIs
@@ -160,18 +164,18 @@ type DeliveryEarningsInsight struct {
 
 // DeliveryRecommendation represents an AI recommendation for delivery partner
 type DeliveryRecommendation struct {
-	ID             string     `json:"id"`
-	DeliveryPersonID string   `json:"delivery_person_id,omitempty"`
-	Type           string     `json:"type"`
-	Title          string     `json:"title"`
-	Message        string     `json:"message"`
-	Priority       string     `json:"priority"`
-	CTARoute       string     `json:"cta_route,omitempty"`
-	Data           *string    `json:"data,omitempty"` // JSON string
-	Acknowledged   bool       `json:"acknowledged"`
-	AcknowledgedAt *time.Time `json:"acknowledged_at,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	ID               string     `json:"id"`
+	DeliveryPersonID string     `json:"delivery_person_id,omitempty"`
+	Type             string     `json:"type"`
+	Title            string     `json:"title"`
+	Message          string     `json:"message"`
+	Priority         string     `json:"priority"`
+	CTARoute         string     `json:"cta_route,omitempty"`
+	Data             *string    `json:"data,omitempty"` // JSON string
+	Acknowledged     bool       `json:"acknowledged"`
+	AcknowledgedAt   *time.Time `json:"acknowledged_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
 }
 
 // DailyEarning represents earnings for a single day (for weekly breakdown)
@@ -184,9 +188,9 @@ type DailyEarning struct {
 
 // WeeklyEarnings represents a week's worth of earnings data
 type WeeklyEarnings struct {
-	TotalEarnings float64        `json:"total_earnings"`
-	TotalTrips    int            `json:"total_trips"`
-	TotalHours    float64        `json:"total_hours"`
+	TotalEarnings  float64        `json:"total_earnings"`
+	TotalTrips     int            `json:"total_trips"`
+	TotalHours     float64        `json:"total_hours"`
 	DailyBreakdown []DailyEarning `json:"daily_breakdown"`
 }
 

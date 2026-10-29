@@ -22,6 +22,12 @@ var ErrOTPRateLimited = errors.New("too many OTP requests, please try again late
 // keep guessing the same one.
 var ErrOTPLocked = errors.New("too many incorrect attempts, request a new OTP")
 
+// OTPTypePasswordReset marks codes issued by POST /auth/forgot-password. They
+// are only redeemable by VerifyPasswordResetOTP, and login OTPs are never
+// redeemable there — otherwise a reset code would double as a login code
+// (and vice versa) through the most-recent-unused-OTP lookup below.
+const OTPTypePasswordReset = "pwd_reset"
+
 const (
 	otpSendWindow    = 10 * time.Minute
 	otpSendMax       = 5 // at most 5 OTPs issued per user per window
@@ -91,10 +97,22 @@ func (r *OTPRepository) CreateOTP(ctx context.Context, userID, otpType string) (
 // (right or wrong) so a wrong guess costs the attacker one of a small,
 // fixed budget instead of being free to retry forever.
 func (r *OTPRepository) VerifyOTP(ctx context.Context, userID, otpCode string) (bool, error) {
+	return r.verify(ctx, userID, otpCode, `type <> '`+OTPTypePasswordReset+`'`)
+}
+
+// VerifyPasswordResetOTP is VerifyOTP restricted to password-reset codes, with
+// the same attempt budget and single-use semantics.
+func (r *OTPRepository) VerifyPasswordResetOTP(ctx context.Context, userID, otpCode string) (bool, error) {
+	return r.verify(ctx, userID, otpCode, `type = '`+OTPTypePasswordReset+`'`)
+}
+
+// verify implements VerifyOTP/VerifyPasswordResetOTP. typeFilter is a fixed
+// SQL predicate from those two callers, never user input.
+func (r *OTPRepository) verify(ctx context.Context, userID, otpCode, typeFilter string) (bool, error) {
 	var otp models.OTP
 	var attempts int
 	query := `SELECT id, user_id, otp_code, type, created_at, expires_at, used, attempts
-	          FROM otps WHERE user_id = $1 AND used = false AND expires_at > $2
+	          FROM otps WHERE user_id = $1 AND used = false AND expires_at > $2 AND ` + typeFilter + `
 	          ORDER BY created_at DESC LIMIT 1`
 
 	err := r.db.QueryRow(ctx, query, userID, time.Now()).Scan(

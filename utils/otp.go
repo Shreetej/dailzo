@@ -8,6 +8,18 @@ import (
 )
 
 func SendOTPEmail(email, otp string) error {
+	return sendMail(email, "Your OTP Code",
+		fmt.Sprintf("Your OTP code is: %s\nThis code will expire in 5 minutes.", otp))
+}
+
+// SendPasswordResetEmail emails the code for POST /auth/reset-password.
+func SendPasswordResetEmail(email, otp string) error {
+	return sendMail(email, "Reset your Dailzo password",
+		fmt.Sprintf("Your password reset code is: %s\nThis code will expire in 5 minutes.\n\n"+
+			"If you didn't ask to reset your password, you can ignore this email.", otp))
+}
+
+func sendMail(email, subject, body string) error {
 	from := os.Getenv("SMTP_EMAIL")
 	password := os.Getenv("SMTP_PASSWORD")
 	smtpHost := os.Getenv("SMTP_HOST")
@@ -17,9 +29,6 @@ func SendOTPEmail(email, otp string) error {
 		return fmt.Errorf("email configuration not set")
 	}
 
-	// Email content
-	subject := "Your OTP Code"
-	body := fmt.Sprintf("Your OTP code is: %s\nThis code will expire in 5 minutes.", otp)
 	message := fmt.Sprintf("Subject: %s\n\n%s", subject, body)
 
 	// Send email with optimized SMTP client

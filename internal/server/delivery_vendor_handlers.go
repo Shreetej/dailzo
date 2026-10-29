@@ -1,6 +1,11 @@
 package server
 
 import (
+	"encoding/json"
+	"log"
+	"time"
+
+	"dailzo/models"
 	"dailzo/pkg/response"
 
 	"github.com/gofiber/fiber/v2"
@@ -35,8 +40,38 @@ func (s *Server) GetDeliveryVendorRiders(c *fiber.Ctx) error {
 	if err != nil {
 		return response.InternalError(c, "Failed to fetch riders")
 	}
+	// These are the riders the fleet is about to approve or reject, so give
+	// it a way to actually look at their KYC documents.
+	for i := range riders {
+		s.attachKYCDocumentURLs(c, &riders[i])
+	}
 
 	return response.Success(c, riders)
+}
+
+// kycURLTTL bounds how long a reviewer's document link stays usable.
+const kycURLTTL = 15 * time.Minute
+
+// attachKYCDocumentURLs fills KYCDocumentURLs with signed URLs for the
+// rider's stored documents. Best-effort: a document that can't be signed is
+// left out (and logged) rather than failing the whole rider list.
+func (s *Server) attachKYCDocumentURLs(c *fiber.Ctx, p *models.DeliveryProfile) {
+	if s.store == nil || p.KYCDocuments == nil {
+		return
+	}
+	var docs map[string]string
+	if err := json.Unmarshal([]byte(*p.KYCDocuments), &docs); err != nil || len(docs) == 0 {
+		return
+	}
+	p.KYCDocumentURLs = make(map[string]string, len(docs))
+	for name, key := range docs {
+		url, err := s.store.PresignedURL(c.Context(), key, kycURLTTL)
+		if err != nil {
+			log.Printf("kyc documents for rider %s: %v", p.ID, err)
+			continue
+		}
+		p.KYCDocumentURLs[name] = url
+	}
 }
 
 // PostDeliveryVendorRidersApprove handles POST /delivery-vendor/riders/:id/approve

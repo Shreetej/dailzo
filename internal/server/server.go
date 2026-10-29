@@ -3,6 +3,7 @@ package server
 import (
 	"dailzo/internal/api"
 	ws "dailzo/internal/websocket"
+	"dailzo/pkg/storage"
 	"dailzo/repository"
 
 	"github.com/gofiber/fiber/v2"
@@ -19,6 +20,7 @@ type Server struct {
 	adminRepo          *repository.AdminRepository
 	otpRepo            *repository.OTPRepository
 	hub                *ws.Hub
+	store              *storage.Store // nil when object storage isn't configured
 }
 
 // NewServer creates a new server instance
@@ -32,6 +34,7 @@ func NewServer(
 	adminRepo *repository.AdminRepository,
 	otpRepo *repository.OTPRepository,
 	hub *ws.Hub,
+	store *storage.Store,
 ) api.ServerInterface {
 	return &Server{
 		userRepo:           userRepo,
@@ -43,6 +46,7 @@ func NewServer(
 		adminRepo:          adminRepo,
 		otpRepo:            otpRepo,
 		hub:                hub,
+		store:              store,
 	}
 }
 

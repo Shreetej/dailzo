@@ -289,16 +289,21 @@ func (r *RegistrationRepository) createOperationalProfile(ctx context.Context, t
 			return fmt.Errorf("failed to look up invite code: %w", err)
 		}
 
+		kycDocuments, err := riderKYCDocuments(payload["kyc_documents"], userID)
+		if err != nil {
+			return err
+		}
+
 		riderID := GetIdToRecord("DLVR")
 		now := time.Now()
 		_, err = tx.Exec(ctx, `
 			INSERT INTO delivery_profiles (
 				id, user_id, name, phone, city, vehicle_type, vehicle_number,
-				license_number, kyc_status, rating, total_trips, is_online,
+				license_number, kyc_status, kyc_documents, rating, total_trips, is_online,
 				vendor_id, is_active, created_on, last_updated_on
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',0.0,0,false,$9,false,$10,$10)`,
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9,0.0,0,false,$10,false,$11,$11)`,
 			riderID, userID, str("first_name"), str("mobile_no"), str("city"), str("vehicle_type"),
-			str("vehicle_number"), str("license_number"), vendorID, now,
+			str("vehicle_number"), str("license_number"), string(kycDocuments), vendorID, now,
 		)
 		if err != nil {
 			return fmt.Errorf("failed to create delivery profile: %w", err)
@@ -307,6 +312,32 @@ func (r *RegistrationRepository) createOperationalProfile(ctx context.Context, t
 	}
 
 	return nil
+}
+
+// ErrInvalidKYCDocument is returned when a submitted document key isn't one
+// of the caller's own uploads.
+var ErrInvalidKYCDocument = errors.New("invalid KYC document reference")
+
+// riderKYCDocuments validates the {document name: storage key} map from the
+// app. Keys come from POST /uploads, which stores under kyc/<user id>/, so a
+// key outside the caller's own prefix would reference someone else's file.
+func riderKYCDocuments(raw interface{}, userID string) ([]byte, error) {
+	docs := map[string]string{}
+	if m, ok := raw.(map[string]interface{}); ok {
+		prefix := "kyc/" + userID + "/"
+		for name, v := range m {
+			key, ok := v.(string)
+			if !ok || !strings.HasPrefix(key, prefix) || strings.Contains(key, "..") {
+				return nil, ErrInvalidKYCDocument
+			}
+			docs[name] = key
+		}
+	}
+	b, err := json.Marshal(docs)
+	if err != nil {
+		return nil, fmt.Errorf("encode kyc documents: %w", err)
+	}
+	return b, nil
 }
 
 // queueApproval inserts a pending row into `approvals` — previously nothing
@@ -435,11 +466,11 @@ func (r *RegistrationRepository) GetVendorOutlets(ctx context.Context, restauran
 	outlets := []map[string]interface{}{}
 	for rows.Next() {
 		var (
-			id, outletType, menu, avgDeliveryTime  string
-			cuisines                               []string
-			costForTwo                             int
-			addressRaw, packagingRaw, hoursRaw     []byte
-			isActive                               bool
+			id, outletType, menu, avgDeliveryTime string
+			cuisines                              []string
+			costForTwo                            int
+			addressRaw, packagingRaw, hoursRaw    []byte
+			isActive                              bool
 		)
 		if err := rows.Scan(
 			&id, &outletType, &menu, &cuisines, &costForTwo,

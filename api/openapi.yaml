@@ -302,6 +302,50 @@ paths:
       responses:
         "200":
           description: OK
+  /auth/forgot-password:
+    post:
+      tags: [Auth]
+      summary: Email a password-reset code
+      description: >
+        Always answers 200 for a well-formed email so the endpoint can't be
+        used to probe which emails have accounts. The 6-digit code expires in
+        5 minutes and is only accepted by /auth/reset-password.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string }
+      responses:
+        "200":
+          description: OK
+        "429":
+          description: Too many reset codes requested
+  /auth/reset-password:
+    post:
+      tags: [Auth]
+      summary: Set a new password using an emailed reset code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, otp, new_password]
+              properties:
+                email: { type: string }
+                otp: { type: string }
+                new_password: { type: string, minLength: 8 }
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: Invalid or expired code, or password too short
+        "429":
+          description: Too many incorrect attempts
   /auth/me:
     get:
       tags: [Auth]

@@ -2,6 +2,9 @@ package server
 
 import (
 	"errors"
+	"log"
+	"net/mail"
+	"strings"
 
 	"dailzo/internal/api"
 	"dailzo/models"
@@ -220,6 +223,87 @@ func (s *Server) PostAuthVerifyOtp(c *fiber.Ctx) error {
 		"token":   token,
 		"user_id": *req.UserId,
 	})
+}
+
+// minPasswordLength matches the openapi new_password minLength.
+const minPasswordLength = 8
+
+// forgotPasswordSentMessage is returned whether or not the email has an
+// account, so this endpoint can't be used to enumerate registered emails.
+const forgotPasswordSentMessage = "If an account exists for this email, a reset code has been sent"
+
+// PostAuthForgotPassword handles POST /auth/forgot-password: emails a
+// single-use, 5-minute code redeemable only at /auth/reset-password.
+func (s *Server) PostAuthForgotPassword(c *fiber.Ctx) error {
+	var req api.PostAuthForgotPasswordJSONRequestBody
+	if err := c.BodyParser(&req); err != nil {
+		return response.BadRequest(c, "Invalid request body")
+	}
+	email := strings.TrimSpace(req.Email)
+	if _, err := mail.ParseAddress(email); err != nil {
+		return response.BadRequest(c, "A valid email is required")
+	}
+
+	user, err := s.userRepo.GetUserByEmailForLogin(c.Context(), email)
+	if err != nil {
+		return response.Success(c, fiber.Map{"message": forgotPasswordSentMessage})
+	}
+
+	otp, err := s.otpRepo.CreateOTP(c.Context(), user.ID, repository.OTPTypePasswordReset)
+	if err != nil {
+		if errors.Is(err, repository.ErrOTPRateLimited) {
+			return response.TooManyRequests(c, err.Error())
+		}
+		return response.InternalError(c, "Failed to create reset code")
+	}
+
+	// Unlike the login OTP's best-effort send, a reset code nobody receives
+	// leaves the user stuck, so surface the failure and let them retry.
+	if err := utils.SendPasswordResetEmail(email, otp.OTPCode); err != nil {
+		log.Printf("forgot-password: send reset email for user %s: %v", user.ID, err)
+		return response.InternalError(c, "Couldn't send the reset email, please try again")
+	}
+
+	return response.Success(c, fiber.Map{"message": forgotPasswordSentMessage})
+}
+
+// PostAuthResetPassword handles POST /auth/reset-password.
+func (s *Server) PostAuthResetPassword(c *fiber.Ctx) error {
+	var req api.PostAuthResetPasswordJSONRequestBody
+	if err := c.BodyParser(&req); err != nil {
+		return response.BadRequest(c, "Invalid request body")
+	}
+	email := strings.TrimSpace(req.Email)
+	code := strings.TrimSpace(req.Otp)
+	if email == "" || code == "" {
+		return response.BadRequest(c, "Email and reset code are required")
+	}
+	if len(req.NewPassword) < minPasswordLength {
+		return response.BadRequest(c, "Password must be at least 8 characters")
+	}
+
+	// Same message as a wrong code, so an unknown email isn't distinguishable.
+	user, err := s.userRepo.GetUserByEmailForLogin(c.Context(), email)
+	if err != nil {
+		return response.BadRequest(c, "Invalid or expired reset code")
+	}
+
+	valid, err := s.otpRepo.VerifyPasswordResetOTP(c.Context(), user.ID, code)
+	if err != nil {
+		if errors.Is(err, repository.ErrOTPLocked) {
+			return response.TooManyRequests(c, err.Error())
+		}
+		return response.BadRequest(c, "Invalid or expired reset code")
+	}
+	if !valid {
+		return response.BadRequest(c, "Invalid or expired reset code")
+	}
+
+	if err := s.userRepo.UpdatePassword(c.Context(), user.ID, req.NewPassword); err != nil {
+		return response.InternalError(c, "Failed to update password")
+	}
+
+	return response.Success(c, fiber.Map{"message": "Password updated. You can now sign in."})
 }
 
 // GetAuthMe handles GET /auth/me
