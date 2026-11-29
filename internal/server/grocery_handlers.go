@@ -96,6 +96,9 @@ func (s *Server) GetGroceryKpis(c *fiber.Ctx) error {
 	if userID == "" {
 		return response.Unauthorized(c, "")
 	}
+	if !partnerOnly(c, "grocery") {
+		return nil
+	}
 
 	kpis, err := s.groceryRepo.GetDailyKpis(c.Context(), userID, time.Now())
 	if err != nil {
@@ -110,6 +113,9 @@ func (s *Server) GetGroceryExpiryAlerts(c *fiber.Ctx) error {
 	userID := getUserIDFromContext(c)
 	if userID == "" {
 		return response.Unauthorized(c, "")
+	}
+	if !partnerOnly(c, "grocery") {
+		return nil
 	}
 
 	alerts, err := s.groceryRepo.GetExpiryAlerts(c.Context(), userID)
@@ -130,6 +136,9 @@ func (s *Server) GetGroceryStockAlerts(c *fiber.Ctx) error {
 	if userID == "" {
 		return response.Unauthorized(c, "")
 	}
+	if !partnerOnly(c, "grocery") {
+		return nil
+	}
 
 	alerts, err := s.groceryRepo.GetStockAlerts(c.Context(), userID)
 	if err != nil {
@@ -148,6 +157,9 @@ func (s *Server) GetGroceryPayoutSummary(c *fiber.Ctx) error {
 	userID := getUserIDFromContext(c)
 	if userID == "" {
 		return response.Unauthorized(c, "")
+	}
+	if !partnerOnly(c, "grocery") {
+		return nil
 	}
 
 	summary, err := s.groceryRepo.GetPayoutSummary(c.Context(), userID)

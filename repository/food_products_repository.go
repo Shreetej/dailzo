@@ -3,11 +3,13 @@ package repository
 import (
 	"context"
 	"dailzo/models"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -65,6 +67,27 @@ func (r *FoodProductRepository) VerifyVendorActive(ctx context.Context, userID s
 	}
 
 	return false, "restaurant_id or outlet_id is required", nil
+}
+
+// ProductOwnedBy reports whether the product exists and whether userID owns
+// the restaurant (restaurants.created_by) or grocery store
+// (grocery_profiles.user_id) that sells it. Product changes and deletes
+// check this; they used to accept any signed-in account.
+func (r *FoodProductRepository) ProductOwnedBy(ctx context.Context, productID, userID string) (found, owned bool, err error) {
+	err = r.db.QueryRow(ctx, `
+		SELECT trim(coalesce(r.created_by, '')) = trim($2)
+		    OR trim(coalesce(g.user_id, '')) = trim($2)
+		FROM food_products p
+		LEFT JOIN restaurants r ON r.id = p.restaurant_id
+		LEFT JOIN grocery_profiles g ON g.id = p.outlet_id
+		WHERE trim(p.id) = trim($1)`, productID, userID).Scan(&owned)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("check product owner: %w", err)
+	}
+	return true, owned, nil
 }
 
 // CreateFoodProduct persists a vendor-created product. outlet_id/category_id

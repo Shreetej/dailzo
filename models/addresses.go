@@ -34,6 +34,7 @@ type DisplayAddress struct {
 	State         *string    `json:"state"`
 	Type          string     `json:"type"`
 	MobileNo      string     `json:"mobileno"`
+	Benchmark     *string    `json:"benchmark"` // Delivery instructions; returned so an edit doesn't wipe them
 	CreatedOn     *time.Time `json:"created_at"`
 	LastUpdatedOn *time.Time `json:"updated_at"`
 	Longitude     *float64   `json:"longitude"` // Longitude field (optional)

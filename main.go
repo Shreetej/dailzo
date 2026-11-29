@@ -96,7 +96,7 @@ func main() {
 	userController := controllers.NewUserController(userRepo, otpRepo)
 	addressController := controllers.NewAddressController(addressRepo)
 	foodProductController := controllers.NewFoodProductController(foodProductRepo, translationRepo)
-	productVariantController := controllers.NewProductVariantController(productVariantRepo)
+	productVariantController := controllers.NewProductVariantController(productVariantRepo, foodProductRepo)
 	paymentController := controllers.NewPaymentController(paymentRepo)
 	orderController := controllers.NewOrderController(orderRepo)
 	orderItemController := controllers.NewOrderItemController(orderItemRepo)
@@ -120,6 +120,11 @@ func main() {
 		store = nil
 	}
 	uploadController := controllers.NewUploadController(store)
+	var media controllers.MediaSource
+	if store != nil {
+		media = store // a nil *Store in the interface would not compare nil
+	}
+	mediaController := controllers.NewMediaController(media)
 	storefrontRepo := repository.NewStorefrontRepository(db.DB)
 	// Fees and VAT are a server-owned policy an admin edits, not constants in
 	// the mobile apps.
@@ -302,8 +307,8 @@ func main() {
 		// explicitly. middleware.AuthenticateRequest (unlike JWTMiddleware)
 		// doesn't call c.Next() itself, so the admin-role check below can run
 		// between authentication and the real handler.
-		if err := middleware.AuthenticateRequest(c); err != nil {
-			return err
+		if !middleware.AuthenticateRequest(c) {
+			return nil // 401 already written
 		}
 		if strings.HasPrefix(c.Path(), "/api/v1/admin/") {
 			userType, _ := c.Locals("user_type").(string)
@@ -336,6 +341,7 @@ func main() {
 	v1.Get("/catalog/categories", storefrontController.GetCategories)
 	v1.Get("/catalog/products", storefrontController.GetProducts)
 	v1.Get("/catalog/restaurants", storefrontController.GetRestaurants)
+	v1.Get("/catalog/popular", storefrontController.GetPopular)
 	// Customisation groups for one product. Registered after the plain
 	// /catalog/products route so it doesn't shadow it.
 	v1.Get("/catalog/products/:id/options", storefrontController.GetProductOptions)
@@ -530,6 +536,8 @@ func main() {
 	// Restaurant registration flow used by the Partner app.
 	// Unified vendor onboarding (restaurant/grocery/delivery) — JWT-scoped.
 	v1.Post("/uploads", jwtHandler, uploadController.Upload)
+	// Product and catalog pictures, public and cached for a year.
+	v1.Get("/media/*", mediaController.Get)
 	v1.Post("/vendor/register", jwtHandler, registrationController.RegisterVendor)
 	v1.Get("/vendor/registration", jwtHandler, registrationController.GetVendorRegistration)
 	// All of these previously had no auth at all — any caller could read or

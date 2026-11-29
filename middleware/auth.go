@@ -1,25 +1,27 @@
 package middleware
 
 import (
+	"dailzo/pkg/response"
 	"dailzo/utils"
 
 	"github.com/gofiber/fiber/v2"
 )
 
 // AuthenticateRequest validates the Authorization header and, on success,
-// attaches user_id/user_type to c.Locals — but unlike JWTMiddleware it does
-// NOT call c.Next() itself. This lets a caller (e.g. main.go's v1Auth) run
-// additional checks (like an admin-only path check) BETWEEN authentication
-// and advancing to the real route handler, which isn't otherwise possible:
-// c.Next() executes the rest of the handler chain synchronously, so any code
-// written after a call to JWTMiddleware()(c) would only run once the real
-// handler had already responded. A non-nil return here means the response
-// was already written (401) and the caller must return it as-is without
-// calling c.Next().
-func AuthenticateRequest(c *fiber.Ctx) error {
+// attaches user_id/user_type to c.Locals and returns true. On failure it
+// writes the 401 and returns false; the caller must then stop without
+// calling c.Next(). Unlike JWTMiddleware it does not call c.Next() itself, so
+// a caller (main.go's v1Auth) can run more checks (like an admin-only path
+// check) between authentication and the route handler.
+//
+// It used to return the error from writing the 401 — nil — so callers that
+// checked `err != nil` carried on into the handler: every protected route
+// ran for callers with no token, answering 401 but with the real data.
+func AuthenticateRequest(c *fiber.Ctx) bool {
 	tokenStr := c.Get("Authorization")
 	if tokenStr == "" {
-		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "Authorization header is missing"})
+		_ = response.Unauthorized(c, "Authorization header is missing")
+		return false
 	}
 
 	// Remove "Bearer " prefix if present
@@ -30,7 +32,8 @@ func AuthenticateRequest(c *fiber.Ctx) error {
 	// Parse and validate the JWT token
 	claims, err := utils.ParseJWT(tokenStr)
 	if err != nil {
-		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "Invalid or expired token"})
+		_ = response.Unauthorized(c, "Invalid or expired token")
+		return false
 	}
 
 	// Attach user ID to the context. This is the ONLY place the
@@ -53,13 +56,13 @@ func AuthenticateRequest(c *fiber.Ctx) error {
 		c.Locals("user_type", userType)
 	}
 
-	return nil
+	return true
 }
 
 func JWTMiddleware() fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		if err := AuthenticateRequest(c); err != nil {
-			return err
+		if !AuthenticateRequest(c) {
+			return nil
 		}
 		return c.Next()
 	}

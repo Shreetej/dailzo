@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"errors"
 	"strconv"
 
 	"dailzo/models"
@@ -69,6 +70,16 @@ func (c *StorefrontController) GetRestaurants(ctx *fiber.Ctx) error {
 		return response.InternalError(ctx, "could not fetch restaurants")
 	}
 	return response.Success(ctx, restaurants)
+}
+
+// GET /catalog/popular?days=30&limit=10
+// Restaurants ranked by orders and products by units sold in the window.
+func (c *StorefrontController) GetPopular(ctx *fiber.Ctx) error {
+	popular, err := c.repo.GetPopular(ctx.Context(), ctx.QueryInt("days", 30), ctx.QueryInt("limit", 10))
+	if err != nil {
+		return response.InternalError(ctx, "could not fetch popular items")
+	}
+	return response.Success(ctx, popular)
 }
 
 // ─── Cart (JWT) ────────────────────────────────────────────────────────────────
@@ -174,6 +185,14 @@ func (c *StorefrontController) CreateOrder(ctx *fiber.Ctx) error {
 	if err != nil {
 		if err.Error() == "cart is empty" {
 			return response.BadRequest(ctx, "cart is empty")
+		}
+		if errors.Is(err, repository.ErrDeliveryAddressRequired) {
+			return response.Error(ctx, fiber.StatusBadRequest, "DELIVERY_ADDRESS_REQUIRED",
+				"add a delivery address to place this order")
+		}
+		if errors.Is(err, repository.ErrCouponNotApplicable) {
+			return response.Error(ctx, fiber.StatusBadRequest, "COUPON_NOT_APPLICABLE",
+				"coupon is not valid for this order")
 		}
 		return response.InternalError(ctx, "could not place order")
 	}
@@ -349,7 +368,7 @@ func (c *StorefrontController) GetProductOptions(ctx *fiber.Ctx) error {
 	return response.Success(ctx, groups)
 }
 
-// GET /cart/quote?cart_type=food&region=SA&tip=0&discount=0
+// GET /cart/quote?cart_type=food&region=SA&tip=0&coupon_code=SAVE15
 //
 // The fully priced bill for the signed-in user's cart. The customer app shows
 // exactly these lines instead of computing fees and VAT itself.
@@ -364,9 +383,11 @@ func (c *StorefrontController) GetCartQuote(ctx *fiber.Ctx) error {
 		cartType = "food"
 	}
 	tip, _ := strconv.ParseFloat(ctx.Query("tip", "0"), 64)
-	discount, _ := strconv.ParseFloat(ctx.Query("discount", "0"), 64)
 
-	quote, err := c.repo.QuoteCart(ctx.Context(), uid, cartType, ctx.Query("region"), tip, discount)
+	// The discount comes from the coupon code, priced on the server; a
+	// client-supplied discount amount is not accepted.
+	quote, err := c.repo.QuoteCart(ctx.Context(), uid, cartType, ctx.Query("region"), tip,
+		ctx.Query("coupon_code"))
 	if err != nil {
 		return response.InternalError(ctx, "could not price cart")
 	}
@@ -428,11 +449,11 @@ func (c *StorefrontController) UpdateBillingConfig(ctx *fiber.Ctx) error {
 // and how many.
 func (c *StorefrontController) PostCartQuote(ctx *fiber.Ctx) error {
 	var body struct {
-		CartType string                 `json:"cart_type"`
-		Region   string                 `json:"region"`
-		Tip      float64                `json:"tip"`
-		Discount float64                `json:"discount"`
-		Lines    []repository.QuoteLine `json:"lines"`
+		CartType   string                 `json:"cart_type"`
+		Region     string                 `json:"region"`
+		Tip        float64                `json:"tip"`
+		CouponCode string                 `json:"coupon_code"`
+		Lines      []repository.QuoteLine `json:"lines"`
 	}
 	if err := ctx.BodyParser(&body); err != nil {
 		return response.BadRequest(ctx, "invalid input")
@@ -442,7 +463,7 @@ func (c *StorefrontController) PostCartQuote(ctx *fiber.Ctx) error {
 	}
 
 	quote, err := c.repo.QuoteLines(ctx.Context(), body.CartType, body.Region,
-		body.Tip, body.Discount, body.Lines)
+		body.Tip, body.CouponCode, body.Lines)
 	if err != nil {
 		return response.InternalError(ctx, "could not price cart")
 	}

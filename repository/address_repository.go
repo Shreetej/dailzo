@@ -62,7 +62,7 @@ func (r *AddressRepository) CreateAddress(ctx context.Context, address models.Ad
 // (including phone numbers and lat/long) belonging to every other user.
 func (r *AddressRepository) GetAddresses(ctx context.Context) ([]models.DisplayAddress, error) {
 	query := `SELECT id, address_line_1, address_line_2, address_line_3, zip_pin, city, state, type,
-	                 longitude, latitude, created_on, last_updated_on, mobileno, name
+	                 longitude, latitude, created_on, last_updated_on, mobileno, name, benchmark
 	          FROM addresses WHERE user_id = $1`
 	rows, err := r.db.Query(ctx, query, LoggedInUserID(ctx))
 

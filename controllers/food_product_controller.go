@@ -95,6 +95,10 @@ func (c *FoodProductController) UpdateFoodProduct(ctx *fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid input"})
 	}
 
+	// The row updated is the body's id, so that is the one to check.
+	if !sellerMayChange(ctx, c.repo, foodProduct.ID) {
+		return nil
+	}
 	if err := c.repo.UpdateFoodProduct(ctx.Context(), foodProduct); err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to update food product"})
 	}
@@ -107,6 +111,9 @@ func (c *FoodProductController) UpdateFoodProduct(ctx *fiber.Ctx) error {
 
 func (c *FoodProductController) DeleteFoodProduct(ctx *fiber.Ctx) error {
 	foodProductID := ctx.Params("id")
+	if !sellerMayChange(ctx, c.repo, foodProductID) {
+		return nil
+	}
 	if err := c.repo.DeleteFoodProduct(ctx.Context(), foodProductID); err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to delete food product"})
 	}

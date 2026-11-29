@@ -40,6 +40,19 @@ func TestStore_PutPresignDelete(t *testing.T) {
 		}
 	})
 
+	obj, err := store.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	got, _ := io.ReadAll(obj.Body)
+	obj.Body.Close()
+	if string(got) != body || obj.Size != int64(len(body)) || obj.ETag == "" {
+		t.Fatalf("Get = %q size %d etag %q", got, obj.Size, obj.ETag)
+	}
+	if _, err := store.Get(ctx, key+".missing"); err != storage.ErrNotFound {
+		t.Fatalf("Get missing = %v, want ErrNotFound", err)
+	}
+
 	url, err := store.PresignedURL(ctx, key, time.Minute)
 	if err != nil {
 		t.Fatalf("PresignedURL: %v", err)
@@ -49,7 +62,7 @@ func TestStore_PutPresignDelete(t *testing.T) {
 		t.Fatalf("GET presigned: %v", err)
 	}
 	defer resp.Body.Close()
-	got, _ := io.ReadAll(resp.Body)
+	got, _ = io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK || string(got) != body {
 		t.Fatalf("GET presigned = %d %q, want 200 %q", resp.StatusCode, got, body)
 	}

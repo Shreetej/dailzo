@@ -132,6 +132,71 @@ func (r *StorefrontRepository) GetRestaurants(ctx context.Context) ([]map[string
 	return collectMaps(rows)
 }
 
+// PopularParams bounds the popularity window: 1–90 days, 1–30 rows. Out of
+// range values fall back to the defaults (30 days, 10 rows).
+func PopularParams(days, limit int) (int, int) {
+	if days < 1 || days > 90 {
+		days = 30
+	}
+	if limit < 1 || limit > 30 {
+		limit = 10
+	}
+	return days, limit
+}
+
+// GetPopular ranks restaurants by order count and products by units sold over
+// the last [days] days, from real (non-cancelled) orders. It is what the
+// customer app's "Popular near you" and "Best sellers" sections are sorted by.
+func (r *StorefrontRepository) GetPopular(ctx context.Context, days, limit int) (map[string]any, error) {
+	days, limit = PopularParams(days, limit)
+
+	restRows, err := r.db.Query(ctx, `
+		SELECT o.restaurant_id, COUNT(*) AS orders
+		FROM orders o
+		WHERE COALESCE(o.restaurant_id, '') <> ''
+		  AND o.status NOT ILIKE '%cancel%'
+		  AND o.order_date >= NOW() - make_interval(days => $1)
+		GROUP BY o.restaurant_id
+		ORDER BY orders DESC, o.restaurant_id
+		LIMIT $2`, days, limit)
+	if err != nil {
+		return nil, fmt.Errorf("popular restaurants: %w", err)
+	}
+	restaurants, err := collectMaps(restRows)
+	if err != nil {
+		return nil, fmt.Errorf("popular restaurants: %w", err)
+	}
+
+	// Line items live in orders.items (jsonb); order_items is unused by
+	// checkout. product_id is trimmed because older rows carry padding.
+	prodRows, err := r.db.Query(ctx, `
+		SELECT TRIM(i->>'product_id') AS product_id,
+		       SUM(COALESCE((i->>'quantity')::int, 0)) AS quantity
+		FROM orders o
+		CROSS JOIN LATERAL jsonb_array_elements(
+			CASE WHEN jsonb_typeof(o.items) = 'array' THEN o.items ELSE '[]'::jsonb END
+		) AS i
+		WHERE o.status NOT ILIKE '%cancel%'
+		  AND o.order_date >= NOW() - make_interval(days => $1)
+		  AND COALESCE(TRIM(i->>'product_id'), '') <> ''
+		GROUP BY 1
+		ORDER BY quantity DESC, product_id
+		LIMIT $2`, days, limit)
+	if err != nil {
+		return nil, fmt.Errorf("popular products: %w", err)
+	}
+	products, err := collectMaps(prodRows)
+	if err != nil {
+		return nil, fmt.Errorf("popular products: %w", err)
+	}
+
+	return map[string]any{
+		"days":        days,
+		"restaurants": restaurants,
+		"products":    products,
+	}, nil
+}
+
 // ─── Cart (server-side, per user) ─────────────────────────────────────────────
 
 // GetCart returns cart lines joined to product/variant details.
@@ -251,9 +316,19 @@ func (r *StorefrontRepository) ClearCart(ctx context.Context, userID, cartType s
 
 // ─── Checkout (cart → order, transactional) ───────────────────────────────────
 
+// ErrDeliveryAddressRequired is returned by Checkout when the order has no
+// delivery address.
+var ErrDeliveryAddressRequired = errors.New("delivery address required")
+
 // Checkout reads the user's server cart for cartType, snapshots it into an order,
 // decrements product stock, clears the cart — all in one transaction.
 func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta map[string]any) (map[string]any, error) {
+	// Every order is delivered, so it needs somewhere to go. The customer
+	// app joined empty address fields with spaces, so a blank string of
+	// spaces reached here and the order was placed with no address.
+	if strings.TrimSpace(strVal(meta["delivery_address"])) == "" {
+		return nil, ErrDeliveryAddressRequired
+	}
 	cartType, _ := meta["cart_type"].(string)
 	if cartType == "" {
 		cartType = "food"
@@ -331,7 +406,11 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 	// construction (the apps clear it when switching store), so the first
 	// non-empty value wins.
 	var cartOutletID, cartRestaurantID string
+	// Every vendor in the cart (a mixed cart spans two), for coupon scope.
+	var cartVendorIDs []string
 	for _, line := range cart {
+		cartVendorIDs = append(cartVendorIDs,
+			strVal(line["outlet_id"]), strVal(line["restaurant_id"]))
 		if cartOutletID == "" {
 			cartOutletID, _ = line["outlet_id"].(string)
 		}
@@ -405,8 +484,19 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 	if err != nil {
 		return nil, fmt.Errorf("failed to price order: %w", err)
 	}
+	// The coupon is priced here from its code. A client-sent "discount" amount
+	// is ignored: it used to be subtracted as-is, so any discount could be
+	// claimed.
+	couponCode := strings.TrimSpace(strVal(meta["coupon_code"]))
+	coupon, err := resolveCoupon(ctx, tx, couponCode, cartVendorIDs, subtotal, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	if coupon.Rejected != "" {
+		return nil, ErrCouponNotApplicable
+	}
 	quote := r.billing.QuoteCart(ctx, billingCfg, subtotal, mrpTotal,
-		toFloat(meta["discount"]), tip, len(items))
+		coupon.Amount, tip, len(items))
 
 	deliveryFee := quote.DeliveryFee + quote.HandlingFee + quote.SmallOrderFee
 	tax := quote.Tax
@@ -443,12 +533,12 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 		                    order_date, cart_type, items, customer_name, restaurant_name,
 		                    delivery_address, payment_method, tip, subtotal, delivery_fee,
 		                    tax_amount, image_path, delivery_otp, pickup_otp, estimated_delivery_time,
-		                    created_on, last_updated_on)
-		VALUES ($1,$2,$3,$20,'pending','preparing',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$5,$5)`,
+		                    discount_amount, coupon_code, created_on, last_updated_on)
+		VALUES ($1,$2,$3,$20,'pending','preparing',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$21,$22,$5,$5)`,
 		orderID, userID, nullIfEmpty(restaurantID), total, now, cartType, string(itemsJSON),
 		strVal(meta["customer_name"]), restaurantName, strVal(meta["delivery_address"]),
 		strVal(meta["payment_method"]), tip, subtotal, deliveryFee, tax, firstImage, deliveryOTP, pickupOTP,
-		estimatedDeliveryTime, nullIfEmpty(cartOutletID))
+		estimatedDeliveryTime, nullIfEmpty(cartOutletID), quote.Discount, nullIfEmpty(coupon.Code))
 	if err != nil {
 		return nil, err
 	}
@@ -776,19 +866,20 @@ func (r *StorefrontRepository) CreateRefund(ctx context.Context, userID string, 
 	now := time.Now()
 	_, err := r.db.Exec(ctx, `
 		INSERT INTO refunds (id, payment_id, user_id, amount, reason, status,
-		                     refund_date, created_on, last_updated_on, created_by)
-		VALUES ($1,$2,$3,$4,$5,'requested',$6,$6,$6,$3)`,
+		                     refund_date, created_on, last_updated_on, created_by, order_id)
+		VALUES ($1,$2,$3,$4,$5,'requested',$6,$6,$6,$3,$7)`,
 		id, nullIfEmpty(strVal(body["payment_id"])), userID,
-		toFloat(body["amount"]), strVal(body["reason"]), now)
+		toFloat(body["amount"]), strVal(body["reason"]), now,
+		nullIfEmpty(strVal(body["order_id"])))
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"id": id, "status": "requested"}, nil
+	return map[string]any{"id": id, "status": "requested", "order_id": strVal(body["order_id"])}, nil
 }
 
 func (r *StorefrontRepository) GetRefunds(ctx context.Context, userID string) ([]map[string]any, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT id, payment_id, user_id, amount::float8 AS amount, reason, status, refund_date, created_on
+		SELECT id, payment_id, order_id, user_id, amount::float8 AS amount, reason, status, refund_date, created_on, last_updated_on
 		FROM refunds WHERE user_id = $1 ORDER BY created_on DESC`, userID)
 	if err != nil {
 		return nil, err
@@ -896,7 +987,8 @@ func (r *StorefrontRepository) GetProductOptionGroups(ctx context.Context, produ
 func (r *StorefrontRepository) QuoteCart(
 	ctx context.Context,
 	userID, cartType, regionCode string,
-	tip, discount float64,
+	tip float64,
+	couponCode string,
 ) (CartQuote, error) {
 	cfg, err := r.billing.GetBillingConfig(ctx, regionCode)
 	if err != nil {
@@ -910,11 +1002,13 @@ func (r *StorefrontRepository) QuoteCart(
 
 	var subtotal, mrpTotal float64
 	itemCount := 0
+	var productIDs []string
 	for _, line := range lines {
 		qty := toInt(line["quantity"])
 		if qty <= 0 {
 			continue
 		}
+		productIDs = append(productIDs, strVal(line["product_id"]))
 
 		price := toFloat(line["price"])
 		if line["variant_price"] != nil {
@@ -935,7 +1029,12 @@ func (r *StorefrontRepository) QuoteCart(
 		itemCount += qty
 	}
 
-	return r.billing.QuoteCart(ctx, cfg, subtotal, mrpTotal, discount, tip, itemCount), nil
+	coupon, err := r.applyCoupon(ctx, couponCode, productIDs, subtotal)
+	if err != nil {
+		return CartQuote{}, err
+	}
+	quote := r.billing.QuoteCart(ctx, cfg, subtotal, mrpTotal, coupon.Amount, tip, itemCount)
+	return withCoupon(quote, coupon), nil
 }
 
 // QuoteLine is one cart line as the client currently shows it.
@@ -958,7 +1057,8 @@ type QuoteLine struct {
 func (r *StorefrontRepository) QuoteLines(
 	ctx context.Context,
 	cartType, regionCode string,
-	tip, discount float64,
+	tip float64,
+	couponCode string,
 	lines []QuoteLine,
 ) (CartQuote, error) {
 	cfg, err := r.billing.GetBillingConfig(ctx, regionCode)
@@ -968,6 +1068,7 @@ func (r *StorefrontRepository) QuoteLines(
 
 	var subtotal, mrpTotal float64
 	itemCount := 0
+	var productIDs []string
 
 	for _, line := range lines {
 		if line.Quantity <= 0 || strings.TrimSpace(line.ProductID) == "" {
@@ -1011,7 +1112,13 @@ func (r *StorefrontRepository) QuoteLines(
 		subtotal += (unit + delta) * float64(line.Quantity)
 		mrpTotal += (*price + delta) * float64(line.Quantity)
 		itemCount += line.Quantity
+		productIDs = append(productIDs, line.ProductID)
 	}
 
-	return r.billing.QuoteCart(ctx, cfg, subtotal, mrpTotal, discount, tip, itemCount), nil
+	coupon, err := r.applyCoupon(ctx, couponCode, productIDs, subtotal)
+	if err != nil {
+		return CartQuote{}, err
+	}
+	quote := r.billing.QuoteCart(ctx, cfg, subtotal, mrpTotal, coupon.Amount, tip, itemCount)
+	return withCoupon(quote, coupon), nil
 }

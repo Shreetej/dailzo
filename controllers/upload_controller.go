@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"dailzo/pkg/response"
@@ -24,7 +25,22 @@ const maxUploadBytes = 8 << 20
 const presignTTL = 15 * time.Minute
 
 // uploadPurposes are the key prefixes a client may upload under.
-var uploadPurposes = map[string]bool{"kyc": true}
+//   - kyc: private documents, read back only by presigned URL.
+//   - product: product pictures, served publicly through /media. Only
+//     sellers upload them, and only pictures.
+var uploadPurposes = map[string]bool{"kyc": true, "product": true}
+
+var productUploaders = map[string]bool{"restaurant": true, "grocery": true, "admin": true}
+
+func uploadAllowed(purpose, userType, contentType string) bool {
+	if !uploadPurposes[purpose] {
+		return false
+	}
+	if purpose == "product" {
+		return productUploaders[userType] && strings.HasPrefix(contentType, "image/")
+	}
+	return true
+}
 
 // allowedUploadTypes maps the sniffed content type to the stored extension.
 // The type is detected from the bytes, not trusted from the client.
@@ -58,6 +74,10 @@ func (c *UploadController) Upload(ctx *fiber.Ctx) error {
 	if !uploadPurposes[purpose] {
 		return response.BadRequest(ctx, "Invalid upload purpose")
 	}
+	userType, _ := ctx.Locals("user_type").(string)
+	if purpose == "product" && !productUploaders[userType] {
+		return response.Forbidden(ctx, "Only sellers can upload product pictures")
+	}
 	fh, err := ctx.FormFile("file")
 	if err != nil {
 		return response.BadRequest(ctx, "A file is required")
@@ -83,6 +103,9 @@ func (c *UploadController) Upload(ctx *fiber.Ctx) error {
 	if !ok {
 		return response.BadRequest(ctx, "Only JPEG, PNG, WebP or PDF files are allowed")
 	}
+	if !uploadAllowed(purpose, userType, contentType) {
+		return response.BadRequest(ctx, "Product pictures must be JPEG, PNG or WebP")
+	}
 
 	random := make([]byte, 16)
 	if _, err := rand.Read(random); err != nil {
@@ -100,10 +123,16 @@ func (c *UploadController) Upload(ctx *fiber.Ctx) error {
 		log.Printf("upload: %v", err)
 		return response.InternalError(ctx, "Upload failed")
 	}
-	return response.Created(ctx, fiber.Map{
+	out := fiber.Map{
 		"key":          key,
 		"url":          url,
 		"content_type": contentType,
 		"size":         fh.Size,
-	})
+	}
+	if purpose == "product" {
+		// What the product's image_url should hold: a host-free path that
+		// never expires, unlike the presigned url.
+		out["path"] = mediaPath(key)
+	}
+	return response.Created(ctx, out)
 }

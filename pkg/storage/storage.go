@@ -20,6 +20,17 @@ import (
 // without storage.
 var ErrNotConfigured = errors.New("object storage is not configured")
 
+// ErrNotFound is returned by Get when no object has the key.
+var ErrNotFound = errors.New("object not found")
+
+// Object is an open object to stream back; the caller closes Body.
+type Object struct {
+	Body        io.ReadCloser
+	Size        int64
+	ContentType string
+	ETag        string
+}
+
 // Config is the S3_* environment settings.
 type Config struct {
 	Endpoint  string // host[:port], no scheme
@@ -64,6 +75,23 @@ func (s *Store) PresignedURL(ctx context.Context, key string, expiry time.Durati
 		return "", fmt.Errorf("presign %s: %w", key, err)
 	}
 	return u.String(), nil
+}
+
+// Get opens an object for reading.
+func (s *Store) Get(ctx context.Context, key string) (*Object, error) {
+	obj, err := s.client.GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get %s: %w", key, err)
+	}
+	info, err := obj.Stat()
+	if err != nil {
+		obj.Close()
+		if minio.ToErrorResponse(err).Code == "NoSuchKey" {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("stat %s: %w", key, err)
+	}
+	return &Object{Body: obj, Size: info.Size, ContentType: info.ContentType, ETag: info.ETag}, nil
 }
 
 // Delete removes an object; deleting a missing key is not an error.

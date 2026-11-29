@@ -54,12 +54,18 @@ type CartQuote struct {
 	// say why delivery is free instead of just showing zero.
 	FreeDelivery  bool    `json:"free_delivery"`
 	SmallOrderFee float64 `json:"small_order_fee"`
-	Discount      float64 `json:"discount"`
-	Tip           float64 `json:"tip"`
-	VATRate       float64 `json:"vat_rate"`
-	Tax           float64 `json:"tax"`
-	Total         float64 `json:"total"`
-	ItemCount     int     `json:"item_count"`
+	// Coupon discount, priced server-side from coupon_code (see coupon.go).
+	Discount float64 `json:"discount"`
+	// The coupon that produced Discount, when one applied.
+	CouponCode string `json:"coupon_code,omitempty"`
+	// Set when a coupon was requested but does not apply: "invalid" or
+	// "min_order". The app drops the coupon and tells the customer.
+	CouponRejected string  `json:"coupon_rejected,omitempty"`
+	Tip            float64 `json:"tip"`
+	VATRate        float64 `json:"vat_rate"`
+	Tax            float64 `json:"tax"`
+	Total          float64 `json:"total"`
+	ItemCount      int     `json:"item_count"`
 	// Below the market's minimum: the app disables checkout and explains.
 	BelowMinimum   bool    `json:"below_minimum"`
 	MinOrderAmount float64 `json:"min_order_amount"`

@@ -3,8 +3,10 @@ package server
 import (
 	"dailzo/internal/api"
 	ws "dailzo/internal/websocket"
+	"dailzo/pkg/response"
 	"dailzo/pkg/storage"
 	"dailzo/repository"
+	"strings"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -51,6 +53,18 @@ func NewServer(
 }
 
 // getUserIDFromContext extracts user ID from fiber context
+// partnerOnly answers 403 unless the caller is the given kind of partner
+// and reports whether the handler may go on. Partner screens look up the
+// caller's own store or delivery profile; another account type has none,
+// which used to surface as a 500.
+func partnerOnly(c *fiber.Ctx, userType string) bool {
+	if t, _ := c.Locals("user_type").(string); t == userType {
+		return true
+	}
+	_ = response.Forbidden(c, "This is only for "+strings.ReplaceAll(userType, "_", " ")+" accounts")
+	return false
+}
+
 func getUserIDFromContext(c *fiber.Ctx) string {
 	userID, ok := c.Locals("user_id").(string)
 	if !ok {

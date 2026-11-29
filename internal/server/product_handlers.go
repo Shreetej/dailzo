@@ -100,6 +100,21 @@ func (s *Server) GetProductsAutoDiscounts(c *fiber.Ctx) error {
 
 // PatchProductsId handles PATCH /products/{id}
 func (s *Server) PatchProductsId(c *fiber.Ctx, id string) error {
+	// Only the seller (or an admin) may change a product; this used to accept
+	// any signed-in account, customers included.
+	if userType, _ := c.Locals("user_type").(string); userType != "admin" {
+		found, owned, err := s.productRepo.ProductOwnedBy(c.Context(), id, getUserIDFromContext(c))
+		if err != nil {
+			return response.InternalError(c, "Failed to update product")
+		}
+		if !found {
+			return response.NotFound(c, "Product not found")
+		}
+		if !owned {
+			return response.Forbidden(c, "You can only change your own products")
+		}
+	}
+
 	var updates map[string]interface{}
 	if err := c.BodyParser(&updates); err != nil {
 		return response.BadRequest(c, "Invalid request body")

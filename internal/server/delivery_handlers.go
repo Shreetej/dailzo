@@ -208,6 +208,9 @@ func (s *Server) GetDeliveryActiveTask(c *fiber.Ctx) error {
 	if userID == "" {
 		return response.Unauthorized(c, "")
 	}
+	if !partnerOnly(c, "delivery_partner") {
+		return nil
+	}
 
 	task, err := s.deliveryRepo.GetActiveTask(c.Context(), userID)
 	if err != nil {

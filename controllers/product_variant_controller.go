@@ -9,17 +9,32 @@ import (
 )
 
 type ProductVariantController struct {
-	repo *repository.ProductVariantRepository
+	repo     *repository.ProductVariantRepository
+	products productOwners // who sells each product, for write checks
 }
 
-func NewProductVariantController(repo *repository.ProductVariantRepository) *ProductVariantController {
-	return &ProductVariantController{repo: repo}
+func NewProductVariantController(repo *repository.ProductVariantRepository, products productOwners) *ProductVariantController {
+	return &ProductVariantController{repo: repo, products: products}
+}
+
+// mayChangeVariant checks the seller of the product an existing variant
+// belongs to (read from the database, not the request body).
+func (c *ProductVariantController) mayChangeVariant(ctx *fiber.Ctx, variantID string) bool {
+	v, err := c.repo.GetProductVariantByID(ctx.Context(), variantID)
+	if err != nil {
+		_ = ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Product variant not found"})
+		return false
+	}
+	return sellerMayChange(ctx, c.products, v.ProductID)
 }
 
 func (c *ProductVariantController) CreateProductVariant(ctx *fiber.Ctx) error {
 	var productVariant models.ProductVariant
 	if err := ctx.BodyParser(&productVariant); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid input"})
+	}
+	if !sellerMayChange(ctx, c.products, productVariant.ProductID) {
+		return nil
 	}
 	id, err := c.repo.CreateProductVariant(ctx.Context(), productVariant)
 	if err != nil {
@@ -55,6 +70,9 @@ func (c *ProductVariantController) UpdateProductVariant(ctx *fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid input"})
 	}
 
+	if !c.mayChangeVariant(ctx, productVariant.ID) {
+		return nil
+	}
 	if err := c.repo.UpdateProductVariant(ctx.Context(), productVariant); err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update product variant"})
 	}
@@ -64,6 +82,9 @@ func (c *ProductVariantController) UpdateProductVariant(ctx *fiber.Ctx) error {
 
 func (c *ProductVariantController) DeleteProductVariant(ctx *fiber.Ctx) error {
 	variantID := ctx.Params("id")
+	if !c.mayChangeVariant(ctx, variantID) {
+		return nil
+	}
 	if err := c.repo.DeleteProductVariant(ctx.Context(), variantID); err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to delete product variant"})
 	}
