@@ -207,13 +207,15 @@ func (r *StorefrontRepository) GetCart(ctx context.Context, userID, cartType str
 	rows, err := r.db.Query(ctx, `
 		SELECT ci.id, ci.cart_type, ci.product_id, ci.variant_id, ci.quantity,
 		       fp.name, fp.image_url, fp.price::float8 AS price,
-		       fp.promo_price::float8 AS promo_price, fp.is_promo, fp.unit, fp.brand,
+		       fp.promo_price::float8 AS promo_price, fp.is_promo, fp.unit, fp.weight::float8 AS weight, fp.brand,
+		       fp.restaurant_id, coalesce(rs.name, '') AS restaurant_name,
 		       pv.variant_name, pv.price::float8 AS variant_price,
 		       ci.selected_option_ids,
 		       COALESCE(opt.options, '[]'::jsonb) AS selected_options,
 		       COALESCE(opt.delta, 0)::float8     AS options_delta
 		FROM cart_items ci
 		JOIN food_products fp ON fp.id = ci.product_id
+		LEFT JOIN restaurants rs ON rs.id = fp.restaurant_id
 		LEFT JOIN product_variants pv ON pv.id = ci.variant_id
 		LEFT JOIN LATERAL (
 		    SELECT jsonb_agg(jsonb_build_object(
@@ -232,6 +234,41 @@ func (r *StorefrontRepository) GetCart(ctx context.Context, userID, cartType str
 		return nil, err
 	}
 	return collectMaps(rows)
+}
+
+// CartOtherRestaurantError means the food cart already holds dishes from
+// another restaurant. A food cart holds one restaurant: a cart with two used
+// to become one order that only the first restaurant saw.
+type CartOtherRestaurantError struct {
+	Restaurant string // the restaurant already in the cart
+}
+
+func (e *CartOtherRestaurantError) Error() string {
+	return "food cart already has dishes from " + e.Restaurant
+}
+
+// otherCartRestaurant returns the name of the restaurant already in the
+// user's food cart when it isn't the one selling productID, else "".
+func (r *StorefrontRepository) otherCartRestaurant(ctx context.Context, userID, productID string) (string, error) {
+	var name string
+	err := r.db.QueryRow(ctx, `
+		SELECT coalesce(rs.name, '')
+		FROM cart_items ci
+		JOIN food_products fp ON fp.id = ci.product_id
+		LEFT JOIN restaurants rs ON rs.id = fp.restaurant_id
+		WHERE ci.user_id = $1 AND ci.cart_type = 'food' AND fp.restaurant_id IS NOT NULL
+		  AND fp.restaurant_id IS DISTINCT FROM (SELECT restaurant_id FROM food_products WHERE trim(id) = trim($2))
+		LIMIT 1`, userID, productID).Scan(&name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("check cart restaurant: %w", err)
+	}
+	if name == "" {
+		name = "another restaurant"
+	}
+	return name, nil
 }
 
 // AddCartItem upserts a line. Two lines for the same product with different
@@ -258,6 +295,14 @@ func (r *StorefrontRepository) AddCartItem(
 	optionsJSON, err := canonicalOptionIDsJSON(selectedOptionIDs)
 	if err != nil {
 		return "", err
+	}
+
+	if cartType == "food" {
+		if other, err := r.otherCartRestaurant(ctx, userID, productID); err != nil {
+			return "", err
+		} else if other != "" {
+			return "", &CartOtherRestaurantError{Restaurant: other}
+		}
 	}
 
 	_, err = r.db.Exec(ctx, `
@@ -320,6 +365,23 @@ func (r *StorefrontRepository) ClearCart(ctx context.Context, userID, cartType s
 // delivery address.
 var ErrDeliveryAddressRequired = errors.New("delivery address required")
 
+// ErrCartManyRestaurants is returned by Checkout when the cart holds dishes
+// from more than one restaurant (carts saved before AddCartItem refused
+// that). Such a cart became one order that only the first restaurant saw.
+var ErrCartManyRestaurants = errors.New("cart has dishes from more than one restaurant")
+
+// cartRestaurantCount counts the different restaurants in the cart lines;
+// grocery lines have none.
+func cartRestaurantCount(cart []map[string]any) int {
+	seen := map[string]bool{}
+	for _, line := range cart {
+		if id := strings.TrimSpace(strVal(line["restaurant_id"])); id != "" {
+			seen[id] = true
+		}
+	}
+	return len(seen)
+}
+
 // Checkout reads the user's server cart for cartType, snapshots it into an order,
 // decrements product stock, clears the cart — all in one transaction.
 func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta map[string]any) (map[string]any, error) {
@@ -361,12 +423,13 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 		SELECT ci.product_id, ci.variant_id, ci.quantity,
 		       fp.name, fp.image_url, fp.price::float8 AS price,
 		       fp.promo_price::float8 AS promo_price, fp.is_promo,
-		       fp.outlet_id, fp.restaurant_id,
+		       fp.outlet_id, fp.restaurant_id, coalesce(rs.name, '') AS restaurant_name,
 		       pv.variant_name, pv.price::float8 AS variant_price,
 		       COALESCE(opt.labels, '[]'::jsonb) AS option_labels,
 		       COALESCE(opt.delta, 0)::float8    AS options_delta
 		FROM cart_items ci
 		JOIN food_products fp ON fp.id = ci.product_id
+		LEFT JOIN restaurants rs ON rs.id = fp.restaurant_id
 		LEFT JOIN product_variants pv ON pv.id = ci.variant_id
 		-- Price the customer's choices HERE, from product_options, rather than
 		-- trusting anything the client sends. The uplift was previously lost
@@ -393,6 +456,9 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 	}
 	if len(cart) == 0 {
 		return nil, errors.New("cart is empty")
+	}
+	if cartRestaurantCount(cart) > 1 {
+		return nil, ErrCartManyRestaurants
 	}
 
 	items := make([]map[string]any, 0, len(cart))
@@ -516,6 +582,14 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 	deliveryOTP := fmt.Sprintf("%04d", now.UnixNano()%10000)
 	pickupOTP := fmt.Sprintf("%04d", (now.UnixNano()/7)%10000)
 
+	// Name the order from the server's own records: the restaurant, or the
+	// grocery store for a grocery-only order. The client's name was often
+	// missing (cart lines restored from the server carry none) or a stand-in
+	// such as "Trdin Mart", so orders showed as "Trdin".
+	if name := sellerNameFor(ctx, tx, restaurantID, cartOutletID); name != "" {
+		restaurantName = name
+	}
+
 	// The client only ever sends restaurant_name (not restaurant_id), so look
 	// the restaurant's stated delivery_time ("30-40") up by name to compute a
 	// real ETA instead of leaving estimated_delivery_time NULL forever.
@@ -534,11 +608,12 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 		                    delivery_address, payment_method, tip, subtotal, delivery_fee,
 		                    tax_amount, image_path, delivery_otp, pickup_otp, estimated_delivery_time,
 		                    discount_amount, coupon_code, created_on, last_updated_on)
-		VALUES ($1,$2,$3,$20,'pending','preparing',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$21,$22,$5,$5)`,
+		VALUES ($1,$2,$3,$20,'pending',$23,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$21,$22,$5,$5)`,
 		orderID, userID, nullIfEmpty(restaurantID), total, now, cartType, string(itemsJSON),
 		strVal(meta["customer_name"]), restaurantName, strVal(meta["delivery_address"]),
 		strVal(meta["payment_method"]), tip, subtotal, deliveryFee, tax, firstImage, deliveryOTP, pickupOTP,
-		estimatedDeliveryTime, nullIfEmpty(cartOutletID), quote.Discount, nullIfEmpty(coupon.Code))
+		estimatedDeliveryTime, nullIfEmpty(cartOutletID), quote.Discount, nullIfEmpty(coupon.Code),
+		initialDeliveryStatus)
 	if err != nil {
 		return nil, err
 	}
@@ -748,6 +823,115 @@ func (r *StorefrontRepository) GetAllOrders(ctx context.Context, status, outletI
 	return collectMaps(rows)
 }
 
+// riderStatuses are the steps a delivery rider may set on an order they
+// carry. "ready" is re-sent unchanged when the rider reaches the restaurant.
+var riderStatuses = map[string]bool{"ready": true, "picked_up": true, "in_transit": true, "out_for_delivery": true, "delivered": true}
+
+// OrderStatusAllowed decides who may set an order's status: the restaurant
+// or store that sells it (any status), its rider (delivery steps only), or an
+// admin. Both status routes used to accept any signed-in account.
+func OrderStatusAllowed(seller, rider bool, userType, status string) bool {
+	switch {
+	case userType == "admin", seller:
+		return true
+	case rider:
+		return riderStatuses[status]
+	}
+	return false
+}
+
+// OrderActor reports whether the order exists, whether userID owns the
+// restaurant (restaurants.created_by) or grocery store
+// (grocery_profiles.user_id) it was placed with, and whether userID is the
+// rider assigned to it (orders.delivery_person_id or its delivery task).
+func (r *StorefrontRepository) OrderActor(ctx context.Context, orderID, userID string) (found, seller, rider bool, err error) {
+	return orderActor(ctx, r.db, orderID, userID)
+}
+
+// OrderActor is StorefrontRepository.OrderActor for the generated order routes.
+func (r *OrderRepository) OrderActor(ctx context.Context, orderID, userID string) (found, seller, rider bool, err error) {
+	return orderActor(ctx, r.db, orderID, userID)
+}
+
+func orderActor(ctx context.Context, db *pgxpool.Pool, orderID, userID string) (found, seller, rider bool, err error) {
+	err = db.QueryRow(ctx, `
+		SELECT trim(coalesce(rs.created_by, '')) = trim($2) OR trim(coalesce(g.user_id, '')) = trim($2),
+		       EXISTS (SELECT 1 FROM delivery_profiles dp
+		               WHERE trim(dp.user_id) = trim($2)
+		                 AND (trim(dp.id) = trim(coalesce(o.delivery_person_id, ''))
+		                      OR EXISTS (SELECT 1 FROM delivery_tasks t
+		                                 WHERE t.order_id = o.id AND trim(t.delivery_person_id) = trim(dp.id))))
+		FROM orders o
+		LEFT JOIN restaurants rs ON rs.id = o.restaurant_id
+		LEFT JOIN grocery_profiles g ON g.id = o.outlet_id
+		WHERE trim(o.id) = trim($1)`, orderID, userID).Scan(&seller, &rider)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, false, nil
+	}
+	if err != nil {
+		return false, false, false, fmt.Errorf("check order actor: %w", err)
+	}
+	return true, seller, rider, nil
+}
+
+// rowQuerier is what restaurantNameFor needs from a pool or a transaction.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// sellerNameFor names whoever sells an order: its restaurant when it has
+// one, else its grocery store; "" when neither is known.
+func sellerNameFor(ctx context.Context, q rowQuerier, restaurantID, outletID string) string {
+	if name := restaurantNameFor(ctx, q, restaurantID); name != "" {
+		return name
+	}
+	if strings.TrimSpace(outletID) == "" {
+		return ""
+	}
+	var name string
+	if err := q.QueryRow(ctx, `SELECT coalesce(store_name, '') FROM grocery_profiles WHERE trim(id) = trim($1)`, outletID).Scan(&name); err != nil {
+		return ""
+	}
+	return name
+}
+
+// restaurantNameFor returns the restaurant's name, or "" when there is no
+// such restaurant.
+func restaurantNameFor(ctx context.Context, q rowQuerier, restaurantID string) string {
+	if strings.TrimSpace(restaurantID) == "" {
+		return ""
+	}
+	var name string
+	if err := q.QueryRow(ctx, `SELECT name FROM restaurants WHERE trim(id) = trim($1)`, restaurantID).Scan(&name); err != nil {
+		return ""
+	}
+	return name
+}
+
+// initialDeliveryStatus is what the customer sees right after checkout: the
+// order is with the restaurant, which hasn't confirmed it yet. It used to be
+// "preparing", so customers saw their food being made before the restaurant
+// had seen the order.
+const initialDeliveryStatus = "placed"
+
+// deliveryStatusFor maps a status set by the vendor or rider onto the
+// customer-facing delivery_status; "" leaves delivery_status as it is.
+func deliveryStatusFor(status string) string {
+	switch status {
+	case "preparing", "confirmed", "accepted":
+		return "preparing"
+	case "ready":
+		return "ready"
+	case "picked_up", "in_transit", "out_for_delivery":
+		return "out_for_delivery"
+	case "delivered":
+		return "delivered"
+	case "cancelled", "rejected":
+		return "cancelled"
+	}
+	return ""
+}
+
 // UpdateOrderStatus sets an order's status (vendor/delivery progressing the
 // order); the change is immediately visible to the customer via GetMyOrders /
 // GetOrder. When the status reflects a delivery milestone it also mirrors the
@@ -755,16 +939,7 @@ func (r *StorefrontRepository) GetAllOrders(ctx context.Context, status, outletI
 // trace event so the delivery dashboard + customer tracking stay in sync.
 func (r *StorefrontRepository) UpdateOrderStatus(ctx context.Context, orderID, status string) error {
 	now := time.Now()
-	// Map the order status onto a customer-facing delivery_status.
-	deliveryStatus := ""
-	switch status {
-	case "picked_up", "out_for_delivery":
-		deliveryStatus = "out_for_delivery"
-	case "delivered":
-		deliveryStatus = "delivered"
-	case "ready":
-		deliveryStatus = "ready"
-	}
+	deliveryStatus := deliveryStatusFor(status)
 	if deliveryStatus != "" {
 		_, err := r.db.Exec(ctx,
 			`UPDATE orders SET status = $2, delivery_status = $3, last_updated_on = $4 WHERE id = $1`,

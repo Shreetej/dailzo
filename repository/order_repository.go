@@ -273,8 +273,11 @@ func (r *OrderRepository) GetOrdersWithFilters(ctx context.Context, status *stri
 
 // UpdateOrderStatus updates only the status of an order
 func (r *OrderRepository) UpdateOrderStatus(ctx context.Context, orderID string, status string) error {
+	// Also move what the customer sees (delivery_status), as the vendor route
+	// does; this route used to leave it unchanged.
 	query := `UPDATE orders
-		SET status = $1, last_updated_on = $2, last_modified_by = $3
+		SET status = $1, last_updated_on = $2, last_modified_by = $3,
+		    delivery_status = COALESCE(NULLIF($5, ''), delivery_status)
 		WHERE id = $4`
 
 	result, err := r.db.Exec(ctx, query,
@@ -282,6 +285,7 @@ func (r *OrderRepository) UpdateOrderStatus(ctx context.Context, orderID string,
 		time.Now(),
 		LoggedInUserID(ctx),
 		orderID,
+		deliveryStatusFor(status),
 	)
 
 	if err != nil {

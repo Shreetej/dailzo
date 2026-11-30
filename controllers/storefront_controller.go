@@ -123,6 +123,10 @@ func (c *StorefrontController) AddCartItem(ctx *fiber.Ctx) error {
 	}
 	id, err := c.repo.AddCartItem(ctx.Context(), uid, body.CartType, body.ProductID,
 		body.VariantID, body.Quantity, body.SelectedOptionIDs)
+	var other *repository.CartOtherRestaurantError
+	if errors.As(err, &other) {
+		return response.Error(ctx, fiber.StatusConflict, "CART_OTHER_RESTAURANT", other.Restaurant)
+	}
 	if err != nil {
 		return response.InternalError(ctx, "could not add to cart")
 	}
@@ -185,6 +189,9 @@ func (c *StorefrontController) CreateOrder(ctx *fiber.Ctx) error {
 	if err != nil {
 		if err.Error() == "cart is empty" {
 			return response.BadRequest(ctx, "cart is empty")
+		}
+		if errors.Is(err, repository.ErrCartManyRestaurants) {
+			return response.Error(ctx, fiber.StatusConflict, "CART_MANY_RESTAURANTS", "order from one restaurant at a time")
 		}
 		if errors.Is(err, repository.ErrDeliveryAddressRequired) {
 			return response.Error(ctx, fiber.StatusBadRequest, "DELIVERY_ADDRESS_REQUIRED",
@@ -269,6 +276,19 @@ func (c *StorefrontController) UpdateVendorOrderStatus(ctx *fiber.Ctx) error {
 	}
 	if !models.IsValidOrderStatus(body.Status) {
 		return response.BadRequest(ctx, "invalid status value")
+	}
+	// Status comes from the restaurant or store selling the order, its rider
+	// for delivery steps, or an admin; this used to accept any account.
+	userType, _ := ctx.Locals("user_type").(string)
+	found, seller, rider, err := c.repo.OrderActor(ctx.Context(), ctx.Params("id"), userID(ctx))
+	if err != nil {
+		return response.InternalError(ctx, "could not update order status")
+	}
+	if !found {
+		return response.NotFound(ctx, "order not found")
+	}
+	if !repository.OrderStatusAllowed(seller, rider, userType, body.Status) {
+		return response.Forbidden(ctx, "you can't change this order's status")
 	}
 	if err := c.repo.UpdateOrderStatus(ctx.Context(), ctx.Params("id"), body.Status); err != nil {
 		return response.InternalError(ctx, "could not update order status")
