@@ -20,6 +20,11 @@ import (
 // DB configured (e.g. a fresh checkout with nothing running yet).
 func testDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
+	// One pool for the whole package: connecting again for every test left
+	// the earlier pools open and ran Postgres out of connections.
+	if db.DB != nil {
+		return db.DB
+	}
 	cfg := config.LoadConfig()
 	db.ConnectDatabase(cfg)
 	if db.DB == nil {

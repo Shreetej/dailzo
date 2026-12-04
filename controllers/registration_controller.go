@@ -187,3 +187,101 @@ func (c *RegistrationController) GetVendorOutlets(ctx *fiber.Ctx) error {
 	}
 	return ctx.JSON(fiber.Map{"outlets": outlets})
 }
+
+// MyOutlets → GET /vendor/outlets: the partner's own outlets.
+func (c *RegistrationController) MyOutlets(ctx *fiber.Ctx) error {
+	userID, _ := ctx.Locals("user_id").(string)
+	if userID == "" {
+		return response.Unauthorized(ctx, "")
+	}
+	outlets, err := c.repo.MyOutlets(ctx.Context(), userID)
+	if err != nil {
+		return response.InternalError(ctx, "could not fetch outlets")
+	}
+	return response.Success(ctx, outlets)
+}
+
+// UpdateMyOutlet → PATCH /vendor/outlets/:id: opening hours, delivery time,
+// cost for two, cuisines, packaging, address or the on/off switch.
+func (c *RegistrationController) UpdateMyOutlet(ctx *fiber.Ctx) error {
+	userID, _ := ctx.Locals("user_id").(string)
+	if userID == "" {
+		return response.Unauthorized(ctx, "")
+	}
+	var body repository.OutletChanges
+	if err := ctx.BodyParser(&body); err != nil {
+		return response.BadRequest(ctx, "invalid body")
+	}
+	err := c.repo.UpdateMyOutlet(ctx.Context(), userID, ctx.Params("id"), body)
+	switch {
+	case errors.Is(err, repository.ErrInvalidOutlet):
+		return response.BadRequest(ctx, err.Error())
+	case errors.Is(err, repository.ErrOutletNotFound):
+		return response.NotFound(ctx, "outlet not found")
+	case err != nil:
+		return response.InternalError(ctx, "could not save the outlet")
+	}
+	return response.Success(ctx, fiber.Map{"id": ctx.Params("id")})
+}
+
+// CreateMyOutlet → POST /vendor/outlets: adds an outlet to the partner's
+// restaurant (same fields as PATCH).
+func (c *RegistrationController) CreateMyOutlet(ctx *fiber.Ctx) error {
+	userID, _ := ctx.Locals("user_id").(string)
+	if userID == "" {
+		return response.Unauthorized(ctx, "")
+	}
+	var body repository.OutletChanges
+	if err := ctx.BodyParser(&body); err != nil {
+		return response.BadRequest(ctx, "invalid body")
+	}
+	id, err := c.repo.CreateMyOutlet(ctx.Context(), userID, body)
+	switch {
+	case errors.Is(err, repository.ErrInvalidOutlet):
+		return response.BadRequest(ctx, err.Error())
+	case errors.Is(err, repository.ErrOutletNotFound):
+		return response.Forbidden(ctx, "no restaurant to add an outlet to")
+	case err != nil:
+		return response.InternalError(ctx, "could not add the outlet")
+	}
+	return response.Created(ctx, fiber.Map{"id": id})
+}
+
+// MyBusiness → GET /vendor/business: the partner's restaurant profile.
+func (c *RegistrationController) MyBusiness(ctx *fiber.Ctx) error {
+	userID, _ := ctx.Locals("user_id").(string)
+	if userID == "" {
+		return response.Unauthorized(ctx, "")
+	}
+	b, err := c.repo.MyBusiness(ctx.Context(), userID)
+	switch {
+	case errors.Is(err, repository.ErrBusinessNotFound):
+		return response.NotFound(ctx, "no restaurant on this account")
+	case err != nil:
+		return response.InternalError(ctx, "could not fetch the business profile")
+	}
+	return response.Success(ctx, b)
+}
+
+// UpdateMyBusiness → PATCH /vendor/business: cuisines, type, delivery time,
+// cover photo, phone, city and postcode.
+func (c *RegistrationController) UpdateMyBusiness(ctx *fiber.Ctx) error {
+	userID, _ := ctx.Locals("user_id").(string)
+	if userID == "" {
+		return response.Unauthorized(ctx, "")
+	}
+	var body repository.BusinessChanges
+	if err := ctx.BodyParser(&body); err != nil {
+		return response.BadRequest(ctx, "invalid body")
+	}
+	err := c.repo.UpdateMyBusiness(ctx.Context(), userID, body)
+	switch {
+	case errors.Is(err, repository.ErrInvalidBusiness):
+		return response.BadRequest(ctx, err.Error())
+	case errors.Is(err, repository.ErrBusinessNotFound):
+		return response.NotFound(ctx, "no restaurant on this account")
+	case err != nil:
+		return response.InternalError(ctx, "could not save the business profile")
+	}
+	return c.MyBusiness(ctx)
+}

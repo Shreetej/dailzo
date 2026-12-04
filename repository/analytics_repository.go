@@ -2,6 +2,8 @@ package repository
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -10,9 +12,30 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// platformCommissionPct is the share the platform retains from a vendor's
-// delivered-order revenue; the remainder is the vendor payout.
-const platformCommissionPct = 0.12
+// defaultCommissionPct is used only for a seller with no rate on record. It
+// matches the commission_rate column default.
+const defaultCommissionPct = 0.15
+
+// commissionPct is the share Trdin keeps from the seller's sales: the rate an
+// admin set on their restaurant or grocery store (Admin › Partners › Set
+// commission). The rest is the seller's payout.
+func (r *AnalyticsRepository) commissionPct(ctx context.Context, role, sellerID string) (float64, error) {
+	q := `SELECT commission_rate::float8 FROM restaurants
+	      WHERE trim(created_by) = trim($1) AND commission_rate IS NOT NULL ORDER BY created_on LIMIT 1`
+	if roleToKind(role) == "grocery" {
+		q = `SELECT commission_rate::float8 FROM grocery_profiles
+		     WHERE trim(user_id) = trim($1) AND commission_rate IS NOT NULL ORDER BY created_on LIMIT 1`
+	}
+	var rate float64
+	err := r.db.QueryRow(ctx, q, sellerID).Scan(&rate)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return defaultCommissionPct, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("commission rate: %w", err)
+	}
+	return rate / 100, nil
+}
 
 // AnalyticsRepository powers the vendor "Product Intelligence" dashboard
 // sections (top products, top categories, low/no-sales). Sales are aggregated
@@ -68,6 +91,15 @@ func roleToKind(role string) string {
 	}
 }
 
+// sellerOwns is a condition that the seller whose user id is the query
+// argument arg (the restaurant's creator or the grocery store's user) sells
+// product fp. Every vendor figure is the caller's own: these used to add up
+// all sellers.
+func sellerOwns(arg string) string {
+	return `(EXISTS (SELECT 1 FROM restaurants rs WHERE rs.id = fp.restaurant_id AND trim(rs.created_by) = trim(` + arg + `))
+  OR EXISTS (SELECT 1 FROM grocery_profiles gp WHERE gp.id = fp.outlet_id AND trim(gp.user_id) = trim(` + arg + `)))`
+}
+
 // timeframeDays parses "7d"/"30d"/"90" into a day count (default 7).
 func timeframeDays(tf string) int {
 	tf = strings.TrimSpace(strings.ToLower(tf))
@@ -78,12 +110,12 @@ func timeframeDays(tf string) int {
 	return 7
 }
 
-// ProductTrends returns the top-selling products of a kind in the window, with
-// a trend % vs the immediately preceding window of equal length.
-func (r *AnalyticsRepository) ProductTrends(ctx context.Context, role, timeframe string) ([]ProductTrend, error) {
+// ProductTrends returns the seller's top-selling products of a kind in the
+// window, with a trend % vs the immediately preceding window of equal length.
+func (r *AnalyticsRepository) ProductTrends(ctx context.Context, role, timeframe, sellerID string) ([]ProductTrend, error) {
 	days := timeframeDays(timeframe)
 	kind := roleToKind(role)
-	const q = `
+	q := `
 WITH cur AS (
   SELECT trim(e->>'product_id') AS pid,
          max(e->>'name') AS name,
@@ -105,11 +137,11 @@ SELECT trim(fp.id), cur.name, coalesce(fp.category,''),
        CASE WHEN coalesce(prev.units,0) = 0 THEN 100.0
             ELSE round((cur.units - prev.units) * 100.0 / prev.units, 1) END AS trend_pct
 FROM cur
-JOIN food_products fp ON trim(fp.id) = cur.pid AND fp.kind = $2
+JOIN food_products fp ON trim(fp.id) = cur.pid AND fp.kind = $2 AND ` + sellerOwns("$3") + `
 LEFT JOIN prev ON prev.pid = cur.pid
 ORDER BY cur.units DESC, cur.revenue DESC
 LIMIT 10`
-	rows, err := r.db.Query(ctx, q, days, kind)
+	rows, err := r.db.Query(ctx, q, days, kind, sellerID)
 	if err != nil {
 		return nil, err
 	}
@@ -128,18 +160,18 @@ LIMIT 10`
 	return out, rows.Err()
 }
 
-// CategoryTrends returns the top categories of a kind in the window, with a
-// trend % vs the preceding window.
-func (r *AnalyticsRepository) CategoryTrends(ctx context.Context, role, timeframe string) ([]CategoryTrend, error) {
+// CategoryTrends returns the seller's top categories of a kind in the
+// window, with a trend % vs the preceding window.
+func (r *AnalyticsRepository) CategoryTrends(ctx context.Context, role, timeframe, sellerID string) ([]CategoryTrend, error) {
 	days := timeframeDays(timeframe)
 	kind := roleToKind(role)
-	const q = `
+	q := `
 WITH cur AS (
   SELECT coalesce(fp.category,'Uncategorised') AS category,
          sum((e->>'quantity')::int) AS units,
          sum((e->>'quantity')::int * (e->>'price')::numeric) AS revenue
   FROM orders o CROSS JOIN LATERAL jsonb_array_elements(o.items) e
-  JOIN food_products fp ON trim(fp.id) = trim(e->>'product_id') AND fp.kind = $2
+  JOIN food_products fp ON trim(fp.id) = trim(e->>'product_id') AND fp.kind = $2 AND ` + sellerOwns("$3") + `
   WHERE o.order_date >= now() - make_interval(days => $1)
   GROUP BY 1
 ),
@@ -147,7 +179,7 @@ prev AS (
   SELECT coalesce(fp.category,'Uncategorised') AS category,
          sum((e->>'quantity')::int) AS units
   FROM orders o CROSS JOIN LATERAL jsonb_array_elements(o.items) e
-  JOIN food_products fp ON trim(fp.id) = trim(e->>'product_id') AND fp.kind = $2
+  JOIN food_products fp ON trim(fp.id) = trim(e->>'product_id') AND fp.kind = $2 AND ` + sellerOwns("$3") + `
   WHERE o.order_date >= now() - make_interval(days => $1 * 2)
     AND o.order_date <  now() - make_interval(days => $1)
   GROUP BY 1
@@ -158,7 +190,7 @@ SELECT cur.category, cur.units, cur.revenue,
 FROM cur LEFT JOIN prev ON prev.category = cur.category
 ORDER BY cur.units DESC, cur.revenue DESC
 LIMIT 8`
-	rows, err := r.db.Query(ctx, q, days, kind)
+	rows, err := r.db.Query(ctx, q, days, kind, sellerID)
 	if err != nil {
 		return nil, err
 	}
@@ -183,22 +215,44 @@ type PayoutSummary struct {
 	Status         string  `json:"status"`
 }
 
-// PayoutSummary computes the vendor payout from delivered orders of the given
-// role (cart_type), net of platform commission, dated to the next
-// reconciliation run.
-func (r *AnalyticsRepository) PayoutSummary(ctx context.Context, role string) (PayoutSummary, error) {
-	cartType := "grocery"
-	if roleToKind(role) == "food" {
-		cartType = "food"
-	}
+// TripsPayoutSummary is a delivery payout: delivered trips and fleet
+// rewards. Amount is what is paid: a fleet's trips less the rewards its
+// riders earned, or a rider's trips plus the rewards they earned.
+type TripsPayoutSummary struct {
+	PayoutSummary
+	TripsAmount float64 `json:"trips_amount"`
+	Rewards     float64 `json:"rewards"`
+}
+
+// PayoutSummary computes the seller's payout: their own items in delivered
+// orders (of the role's kind), net of platform commission, dated to the next
+// reconciliation run. Counting items rather than order totals keeps a mixed
+// food-and-grocery order's other seller's items out.
+func (r *AnalyticsRepository) PayoutSummary(ctx context.Context, role, sellerID string) (PayoutSummary, error) {
 	var gross float64
 	if err := r.db.QueryRow(ctx,
-		`SELECT coalesce(sum(total_amount),0) FROM orders
-		 WHERE lower(status) = 'delivered' AND cart_type = $1`, cartType).
+		`SELECT coalesce(sum((e->>'quantity')::int * (e->>'price')::numeric), 0)
+		 FROM orders o CROSS JOIN LATERAL jsonb_array_elements(coalesce(o.items, '[]'::jsonb)) e
+		 JOIN food_products fp ON trim(fp.id) = trim(e->>'product_id') AND fp.kind = $1 AND `+sellerOwns("$2")+`
+		 WHERE lower(o.status) = 'delivered'`, roleToKind(role), sellerID).
 		Scan(&gross); err != nil {
 		return PayoutSummary{}, err
 	}
-	net := gross * (1 - platformCommissionPct)
+	pct, err := r.commissionPct(ctx, role, sellerID)
+	if err != nil {
+		return PayoutSummary{}, err
+	}
+	net := gross * (1 - pct)
+
+	// Complaint refunds the seller gave come out of their payout.
+	var refunds float64
+	if err := r.db.QueryRow(ctx, `SELECT coalesce(sum(c.refund_amount),0)::float8 FROM complaints c
+		WHERE c.refund_paid_by IN ('restaurant','grocery') AND c.refund_payer_id IN (
+		  SELECT id FROM restaurants WHERE trim(created_by) = trim($1)
+		  UNION SELECT id FROM grocery_profiles WHERE trim(user_id) = trim($1))`, sellerID).Scan(&refunds); err != nil {
+		return PayoutSummary{}, fmt.Errorf("payout refunds: %w", err)
+	}
+	net -= refunds
 
 	// Payout date follows the reconciliation cadence. Prefer the config's
 	// precomputed next_run_on; fall back to a cadence-based estimate.
@@ -376,10 +430,10 @@ func (r *AnalyticsRepository) NotifyUnmetDemand(ctx context.Context, query, admi
 // LowSellers returns products of a kind that have sold at least once but are
 // moving slowly — ranked by staleness (days since last sale) then fewest units
 // in the window, so the partner can promote or delist them.
-func (r *AnalyticsRepository) LowSellers(ctx context.Context, role, timeframe string) ([]LowSeller, error) {
+func (r *AnalyticsRepository) LowSellers(ctx context.Context, role, timeframe, sellerID string) ([]LowSeller, error) {
 	days := timeframeDays(timeframe)
 	kind := roleToKind(role)
-	const q = `
+	q := `
 WITH sales AS (
   SELECT trim(e->>'product_id') AS pid,
          max(o.order_date) AS last_sold,
@@ -393,10 +447,10 @@ SELECT trim(fp.id), fp.name, coalesce(fp.category,''),
        to_char(s.last_sold, 'YYYY-MM-DD"T"HH24:MI:SS'),
        greatest(extract(day from now() - s.last_sold)::int, 0) AS days_since
 FROM sales s
-JOIN food_products fp ON trim(fp.id) = s.pid AND fp.kind = $2
+JOIN food_products fp ON trim(fp.id) = s.pid AND fp.kind = $2 AND ` + sellerOwns("$3") + `
 ORDER BY days_since DESC, s.units_win ASC
 LIMIT 10`
-	rows, err := r.db.Query(ctx, q, days, kind)
+	rows, err := r.db.Query(ctx, q, days, kind, sellerID)
 	if err != nil {
 		return nil, err
 	}

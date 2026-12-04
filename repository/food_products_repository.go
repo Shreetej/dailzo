@@ -69,6 +69,52 @@ func (r *FoodProductRepository) VerifyVendorActive(ctx context.Context, userID s
 	return false, "restaurant_id or outlet_id is required", nil
 }
 
+// categoryIDByName finds the catalog category called name (any case) for
+// kind ('food' or 'grocery'), preferring a top-level one; nil when none.
+func (r *FoodProductRepository) categoryIDByName(ctx context.Context, kind, name string) (*string, error) {
+	if kind == "" {
+		kind = "food"
+	}
+	var id string
+	err := r.db.QueryRow(ctx, `
+		SELECT id FROM categories
+		WHERE kind = $1 AND lower(trim(name)) = lower(trim($2))
+		ORDER BY (parent_id IS NULL) DESC, id LIMIT 1`, kind, name).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find category %q: %w", name, err)
+	}
+	return &id, nil
+}
+
+// PartnerBusiness finds the restaurant, or else the grocery store, that
+// userID owns, for a new product that didn't name one. The Partner app never
+// sent restaurant_id, so every dish a restaurant added was refused. Empty
+// strings when the account owns neither.
+func (r *FoodProductRepository) PartnerBusiness(ctx context.Context, userID string) (restaurantID, outletID string, err error) {
+	err = r.db.QueryRow(ctx, `
+		SELECT id FROM restaurants WHERE created_by = $1
+		ORDER BY is_active DESC, created_on LIMIT 1`, userID).Scan(&restaurantID)
+	if err == nil {
+		return strings.TrimSpace(restaurantID), "", nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", "", fmt.Errorf("find partner restaurant: %w", err)
+	}
+	err = r.db.QueryRow(ctx, `
+		SELECT id FROM grocery_profiles WHERE user_id = $1
+		ORDER BY is_active DESC LIMIT 1`, userID).Scan(&outletID)
+	if err == nil {
+		return "", strings.TrimSpace(outletID), nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", "", fmt.Errorf("find partner store: %w", err)
+	}
+	return "", "", nil
+}
+
 // ProductOwnedBy reports whether the product exists and whether userID owns
 // the restaurant (restaurants.created_by) or grocery store
 // (grocery_profiles.user_id) that sells it. Product changes and deletes
@@ -110,12 +156,24 @@ func (r *FoodProductRepository) CreateFoodProduct(ctx context.Context, foodProdu
 		}
 	}
 
+	// The Partner app sends the category's name only; without the id the
+	// dish was missing from the customer app's category pages.
+	if (foodProduct.CategoryID == nil || *foodProduct.CategoryID == "") && foodProduct.Category != "" {
+		catID, err := r.categoryIDByName(ctx, foodProduct.Kind, foodProduct.Category)
+		if err != nil {
+			return "", err
+		}
+		foodProduct.CategoryID = catID
+	}
+
 	id := GetIdToRecord("FPROD")
 	query := `INSERT INTO food_products
     (id, name, description, category, category_id, kind, type, price, image_url, is_active,
      stock_quantity, is_promo, promo_price, brand, unit, weight, outlet_id, restaurant_id,
-     created_on, last_updated_on, created_by, last_modified_by)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $19, $20, $20)
+     created_on, last_updated_on, created_by, last_modified_by,
+     low_stock_threshold, expiry_date, storage_type)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $19, $20, $20,
+     $21, $22, $23)
     RETURNING id`
 
 	now := time.Now()
@@ -140,6 +198,9 @@ func (r *FoodProductRepository) CreateFoodProduct(ctx context.Context, foodProdu
 		foodProduct.RestaurantId,
 		now,
 		LoggedInUserID(ctx),
+		foodProduct.LowStockThreshold,
+		foodProduct.ExpiryDate,
+		foodProduct.StorageType,
 	).Scan(&foodProduct.ID)
 	if err != nil {
 		println("Error in query :", err.Error())
@@ -354,9 +415,13 @@ func (r *FoodProductRepository) DeleteFoodProduct(ctx context.Context, id string
 // is non-empty, results are scoped to products created by that user (the
 // authenticated vendor), so a vendor only sees their own catalog.
 func (r *FoodProductRepository) GetProductsWithFilters(ctx context.Context, category, stock *string, promo *bool, expiry, role *string, ownerID string) ([]models.FoodProduct, error) {
-	query := `SELECT id, name, description, price, category, image_url, is_active,
+	// A dish saved without a description, category or photo has NULL there;
+	// scanned straight into a string it failed the whole menu.
+	query := `SELECT id, name, coalesce(description, ''), price, coalesce(category, ''),
+		coalesce(image_url, ''), coalesce(is_active, true),
 		stock_quantity, low_stock_threshold, expiry_date, is_promo, auto_discount_pct,
-		outlet_id, created_on, last_updated_on
+		outlet_id, created_on, last_updated_on, coalesce(available_times::text, ''),
+		brand, unit, weight::float8, promo_price::float8, storage_type
 		FROM food_products WHERE 1=1`
 
 	args := []interface{}{}
@@ -424,7 +489,13 @@ func (r *FoodProductRepository) GetProductsWithFilters(ctx context.Context, cate
 		args = append(args, ownerID)
 	}
 
-	query += " AND is_active = true ORDER BY name ASC"
+	// The partner sees their whole menu, including dishes they took off sale,
+	// so they can put them back on sale; the Menu shows those under "Off
+	// today". Anyone else only sees what is on sale.
+	if ownerID == "" {
+		query += " AND is_active = true"
+	}
+	query += " ORDER BY sort_order, name ASC"
 
 	rows, err := r.db.Query(ctx, query, args...)
 	if err != nil {
@@ -433,17 +504,25 @@ func (r *FoodProductRepository) GetProductsWithFilters(ctx context.Context, cate
 	defer rows.Close()
 
 	var products []models.FoodProduct
+	now, loc := time.Now(), models.MarketLocation()
 	for rows.Next() {
 		var p models.FoodProduct
+		var rawTimes string
 		err := rows.Scan(
 			&p.ID, &p.Name, &p.Description, &p.Price, &p.Category,
 			&p.ImageURL, &p.IsActive, &p.StockQuantity, &p.LowStockThreshold,
 			&p.ExpiryDate, &p.IsPromo, &p.AutoDiscountPct, &p.OutletID,
-			&p.CreatedOn, &p.LastUpdatedOn,
+			&p.CreatedOn, &p.LastUpdatedOn, &rawTimes,
+			&p.Brand, &p.Unit, &p.Weight, &p.PromoPrice, &p.StorageType,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan product: %w", err)
 		}
+		if times, err := models.ParseDishTimes([]byte(rawTimes)); err == nil {
+			p.AvailableTimes = times
+		}
+		a := models.Availability(p.AvailableTimes, now, loc)
+		p.DishAvailability = &a
 		products = append(products, p)
 	}
 
@@ -533,6 +612,22 @@ func (r *FoodProductRepository) GetAutoDiscounts(ctx context.Context, outletID s
 func (r *FoodProductRepository) PatchProduct(ctx context.Context, id string, updates map[string]interface{}) error {
 	if len(updates) == 0 {
 		return nil
+	}
+
+	// A dish moved to another category also moves to that catalog category,
+	// which is what the customer app's category pages list by.
+	if name, ok := updates["category"].(string); ok {
+		if _, set := updates["category_id"]; !set {
+			var kind string
+			_ = r.db.QueryRow(ctx, `SELECT coalesce(kind, 'food') FROM food_products WHERE trim(id) = trim($1)`, id).Scan(&kind)
+			catID, err := r.categoryIDByName(ctx, kind, name)
+			if err != nil {
+				return err
+			}
+			if catID != nil {
+				updates["category_id"] = *catID
+			}
+		}
 	}
 
 	// Build dynamic update query

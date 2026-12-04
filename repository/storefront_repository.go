@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"dailzo/models"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -69,7 +71,8 @@ func (r *StorefrontRepository) GetProducts(ctx context.Context, categoryID, outl
 		SELECT fp.id, fp.name, fp.description, fp.category, fp.category_id, fp.kind, fp.type::text AS type,
 		       fp.price::float8 AS price, fp.image_url, fp.is_active,
 		       fp.stock_quantity, fp.is_promo, fp.promo_price::float8 AS promo_price,
-		       fp.brand, fp.unit, fp.weight::float8 AS weight, fp.outlet_id, fp.restaurant_id
+		       fp.brand, fp.unit, fp.weight::float8 AS weight, fp.outlet_id, fp.restaurant_id,
+		       fp.available_times::text AS available_times
 		FROM food_products fp
 		LEFT JOIN restaurants r ON fp.restaurant_id = r.id
 		LEFT JOIN grocery_profiles gp ON fp.outlet_id = gp.id
@@ -101,12 +104,55 @@ func (r *StorefrontRepository) GetProducts(ctx context.Context, categoryID, outl
 	// High cap so the customer app can pull the whole catalog in one call to
 	// build the home/grocery views; category/restaurant-filtered calls return
 	// far fewer rows anyway.
-	query += " ORDER BY fp.name LIMIT 5000"
+	query += " ORDER BY fp.sort_order, fp.name LIMIT 5000"
 	rows, err := r.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	return collectMaps(rows)
+	products, err := collectMaps(rows)
+	if err != nil {
+		return nil, err
+	}
+	annotateDishTimes(products, clockNow())
+	return products, nil
+}
+
+// clockNow is the current time; tests replace it.
+var clockNow = time.Now
+
+// annotateDishTimes tells customers which dishes they can order now: each
+// row gets available_now (and available_from / available_from_day when not),
+// available_times becomes the parsed times (or nil), and dishes outside their
+// times move after the others, keeping the partner's order within each part.
+func annotateDishTimes(products []map[string]any, now time.Time) {
+	loc := models.MarketLocation()
+	for _, p := range products {
+		raw, _ := p["available_times"].(string)
+		times, err := models.ParseDishTimes([]byte(raw))
+		if err != nil {
+			times = nil // unreadable times never hide a dish
+		}
+		a := models.Availability(times, now, loc)
+		p["available_times"] = times
+		p["available_now"] = a.AvailableNow
+		p["available_from"] = a.AvailableFrom
+		p["available_from_day"] = a.AvailableFromDay
+	}
+	sort.SliceStable(products, func(i, j int) bool {
+		return products[i]["available_now"] == true && products[j]["available_now"] != true
+	})
+}
+
+// checkDishTimes refuses a dish outside the times its partner set.
+func checkDishTimes(name, rawTimes string, now time.Time) error {
+	times, err := models.ParseDishTimes([]byte(rawTimes))
+	if err != nil || times == nil {
+		return nil
+	}
+	if a := models.Availability(times, now, models.MarketLocation()); !a.AvailableNow {
+		return &DishNotAvailableError{Dish: name, DishAvailability: a}
+	}
+	return nil
 }
 
 // GetRestaurants lists seeded restaurants for the food home / detail lookup.
@@ -297,6 +343,17 @@ func (r *StorefrontRepository) AddCartItem(
 		return "", err
 	}
 
+	var name, rawTimes string
+	err = r.db.QueryRow(ctx, `
+		SELECT name, coalesce(available_times::text, '')
+		FROM food_products WHERE trim(id) = trim($1)`, productID).Scan(&name, &rawTimes)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("read dish times: %w", err)
+	}
+	if err := checkDishTimes(name, rawTimes, clockNow()); err != nil {
+		return "", err
+	}
+
 	if cartType == "food" {
 		if other, err := r.otherCartRestaurant(ctx, userID, productID); err != nil {
 			return "", err
@@ -426,7 +483,8 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 		       fp.outlet_id, fp.restaurant_id, coalesce(rs.name, '') AS restaurant_name,
 		       pv.variant_name, pv.price::float8 AS variant_price,
 		       COALESCE(opt.labels, '[]'::jsonb) AS option_labels,
-		       COALESCE(opt.delta, 0)::float8    AS options_delta
+		       COALESCE(opt.delta, 0)::float8    AS options_delta,
+		       coalesce(fp.available_times::text, '') AS available_times
 		FROM cart_items ci
 		JOIN food_products fp ON fp.id = ci.product_id
 		LEFT JOIN restaurants rs ON rs.id = fp.restaurant_id
@@ -459,6 +517,13 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 	}
 	if cartRestaurantCount(cart) > 1 {
 		return nil, ErrCartManyRestaurants
+	}
+	// A dish added at lunch can sit in the cart past its time.
+	checkAt := clockNow()
+	for _, line := range cart {
+		if err := checkDishTimes(strVal(line["name"]), strVal(line["available_times"]), checkAt); err != nil {
+			return nil, err
+		}
 	}
 
 	items := make([]map[string]any, 0, len(cart))
@@ -686,7 +751,8 @@ const orderSelectColumns = `
 		       total_amount::float8 AS total_amount, subtotal::float8 AS subtotal,
 		       delivery_fee::float8 AS delivery_fee, tax_amount::float8 AS tax_amount,
 		       tip::float8 AS tip, order_date, cart_type, items, customer_name,
-		       delivery_address, payment_method, image_path, delivery_otp`
+		       delivery_address, payment_method, image_path, delivery_otp,
+		       prep_minutes, accepted_at`
 
 // GetVendorOrders lists orders belonging to one vendor. scope is the caller's
 // own businesses/outlets and is always applied; outletID, when given, narrows
@@ -797,6 +863,9 @@ func restrictItemsToScope(order map[string]any, scope VendorScope) {
 	if attributed {
 		order["items"] = mine
 	}
+	// How many lines belonged to other stores, so the partner can see the
+	// order had more in it without seeing what.
+	order["other_store_items"] = len(lines) - len(mine)
 }
 
 // GetAllOrders is the unscoped read, kept for admin/platform callers.
@@ -937,6 +1006,27 @@ func deliveryStatusFor(status string) string {
 // GetOrder. When the status reflects a delivery milestone it also mirrors the
 // delivery_status column, advances the matching delivery_tasks row, and logs a
 // trace event so the delivery dashboard + customer tracking stay in sync.
+// MaxPrepMinutes is the longest preparation time a kitchen may promise.
+const MaxPrepMinutes = 180
+
+// AcceptOrder records the kitchen's promise when it accepts an order: the
+// preparation time it picked (0 keeps whatever was saved before) and the
+// moment of acceptance (kept from the first acceptance if it is repeated).
+func (r *StorefrontRepository) AcceptOrder(ctx context.Context, orderID string, prepMinutes int) error {
+	if prepMinutes < 0 || prepMinutes > MaxPrepMinutes {
+		return fmt.Errorf("prep minutes %d out of range", prepMinutes)
+	}
+	_, err := r.db.Exec(ctx, `
+		UPDATE orders
+		SET prep_minutes = COALESCE(NULLIF($2, 0), prep_minutes),
+		    accepted_at  = COALESCE(accepted_at, NOW())
+		WHERE id = $1`, orderID, prepMinutes)
+	if err != nil {
+		return fmt.Errorf("accept order %s: %w", orderID, err)
+	}
+	return nil
+}
+
 func (r *StorefrontRepository) UpdateOrderStatus(ctx context.Context, orderID, status string) error {
 	now := time.Now()
 	deliveryStatus := deliveryStatusFor(status)
@@ -1012,15 +1102,39 @@ func (r *StorefrontRepository) CreateComplaint(ctx context.Context, userID strin
 	// NULL instead of violating the FK (which would 500 the whole request).
 	_, err := r.db.Exec(ctx, `
 		INSERT INTO complaints (id, order_id, user_id, complaint_type, description,
-		                        status, priority, created_on, last_updated_on)
-		VALUES ($1,(SELECT id FROM orders WHERE id=$2),$3,$4,$5,'open',$6,$7,$7)`,
+		                        status, priority, created_on, last_updated_on,
+		                        requested_refund, photo_urls)
+		VALUES ($1,(SELECT id FROM orders WHERE id=$2),$3,$4,$5,'open',$6,$7,$7,$8,$9::jsonb)`,
 		id, nullIfEmpty(strVal(body["order_id"])), userID,
 		strVal(body["complaint_type"]), strVal(body["description"]),
-		defaultStr(strVal(body["priority"]), "medium"), now)
+		defaultStr(strVal(body["priority"]), "medium"), now,
+		requestedRefund(body["requested_refund"]), complaintPhotos(body["photo_urls"]))
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"id": id, "status": "open"}, nil
+}
+
+// requestedRefund is the amount the customer asked back, if any.
+func requestedRefund(v any) *float64 {
+	if f := toFloat(v); f > 0 {
+		return &f
+	}
+	return nil
+}
+
+// complaintPhotos keeps the photo paths the customer attached (at most 5).
+func complaintPhotos(v any) string {
+	out := []string{}
+	if list, ok := v.([]any); ok {
+		for _, p := range list {
+			if s, ok := p.(string); ok && strings.TrimSpace(s) != "" && len(out) < 5 {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+	}
+	b, _ := json.Marshal(out)
+	return string(b)
 }
 
 func (r *StorefrontRepository) GetComplaints(ctx context.Context, userID string) ([]map[string]any, error) {

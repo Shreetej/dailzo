@@ -19,11 +19,70 @@ func NewMarketingController(repo *repository.MarketingRepository, regRepo *repos
 
 // GET /marketing/discounts
 func (c *MarketingController) GetDiscounts(ctx *fiber.Ctx) error {
-	discounts, err := c.repo.GetDiscounts(ctx.Context())
+	discounts, err := c.repo.GetDiscounts(ctx.Context(), "")
 	if err != nil {
 		return response.InternalError(ctx, "could not fetch discounts")
 	}
 	return response.Success(ctx, discounts)
+}
+
+// GET /vendor/marketing/discounts — the partner's own campaigns. The Partner
+// app listed every restaurant's (21 copies of SAVE15) from the public list.
+func (c *MarketingController) GetMyDiscounts(ctx *fiber.Ctx) error {
+	owner, ok := c.partnerScope(ctx)
+	if !ok {
+		return response.Unauthorized(ctx, "authentication required")
+	}
+	discounts, err := c.repo.GetDiscounts(ctx.Context(), owner)
+	if err != nil {
+		return response.InternalError(ctx, "could not fetch discounts")
+	}
+	return response.Success(ctx, discounts)
+}
+
+// GET /vendor/marketing/ads — the partner's own ad campaigns.
+func (c *MarketingController) GetMyAdCampaigns(ctx *fiber.Ctx) error {
+	owner, ok := c.partnerScope(ctx)
+	if !ok {
+		return response.Unauthorized(ctx, "authentication required")
+	}
+	ads, err := c.repo.GetAdCampaigns(ctx.Context(), owner)
+	if err != nil {
+		return response.InternalError(ctx, "could not fetch ad campaigns")
+	}
+	return response.Success(ctx, ads)
+}
+
+// partnerScope is the owner to filter by: the caller, or "" (everything)
+// for an admin. ok is false when nobody is signed in.
+func (c *MarketingController) partnerScope(ctx *fiber.Ctx) (string, bool) {
+	if t, _ := ctx.Locals("user_type").(string); t == "admin" {
+		return "", true
+	}
+	uid := userID(ctx)
+	return uid, uid != ""
+}
+
+// ownRestaurant sets the campaign's restaurant to the caller's own: a
+// partner could name any restaurant before. Admins keep what they sent.
+// Returns false after writing the response when the caller has none.
+func (c *MarketingController) ownRestaurant(ctx *fiber.Ctx, restaurantID *string) (bool, error) {
+	if t, _ := ctx.Locals("user_type").(string); t == "admin" {
+		return true, nil
+	}
+	uid := userID(ctx)
+	if uid == "" {
+		return false, response.Unauthorized(ctx, "authentication required")
+	}
+	rid, err := c.repo.OwnedRestaurantID(ctx.Context(), uid)
+	if err != nil {
+		return false, response.InternalError(ctx, "could not check your restaurant")
+	}
+	if rid == "" {
+		return false, response.Forbidden(ctx, "only a restaurant partner can create campaigns")
+	}
+	*restaurantID = rid
+	return true, nil
 }
 
 // POST /marketing/discounts
@@ -36,6 +95,17 @@ func (c *MarketingController) CreateDiscount(ctx *fiber.Ctx) error {
 		return response.BadRequest(ctx, "code and type are required")
 	}
 
+	var rid string
+	if discount.RestaurantID != nil {
+		rid = *discount.RestaurantID
+	}
+	if ok, err := c.ownRestaurant(ctx, &rid); !ok {
+		return err
+	}
+	if rid != "" {
+		discount.RestaurantID = &rid
+	}
+
 	created, err := c.repo.CreateDiscount(ctx.Context(), discount)
 	if err != nil {
 		return response.InternalError(ctx, "could not create discount")
@@ -45,7 +115,7 @@ func (c *MarketingController) CreateDiscount(ctx *fiber.Ctx) error {
 
 // GET /marketing/ads
 func (c *MarketingController) GetAdCampaigns(ctx *fiber.Ctx) error {
-	ads, err := c.repo.GetAdCampaigns(ctx.Context())
+	ads, err := c.repo.GetAdCampaigns(ctx.Context(), "")
 	if err != nil {
 		return response.InternalError(ctx, "could not fetch ad campaigns")
 	}
@@ -62,6 +132,17 @@ func (c *MarketingController) CreateAdCampaign(ctx *fiber.Ctx) error {
 		return response.BadRequest(ctx, "name and kind are required")
 	}
 
+	var rid string
+	if campaign.RestaurantID != nil {
+		rid = *campaign.RestaurantID
+	}
+	if ok, err := c.ownRestaurant(ctx, &rid); !ok {
+		return err
+	}
+	if rid != "" {
+		campaign.RestaurantID = &rid
+	}
+
 	created, err := c.repo.CreateAdCampaign(ctx.Context(), campaign)
 	if err != nil {
 		return response.InternalError(ctx, "could not create ad campaign")
@@ -74,6 +155,18 @@ func (c *MarketingController) StopAdCampaign(ctx *fiber.Ctx) error {
 	id := ctx.Params("id")
 	if id == "" {
 		return response.BadRequest(ctx, "campaign id is required")
+	}
+	if t, _ := ctx.Locals("user_type").(string); t != "admin" {
+		found, owned, err := c.repo.AdCampaignOwnedBy(ctx.Context(), id, userID(ctx))
+		if err != nil {
+			return response.InternalError(ctx, "could not check the campaign")
+		}
+		if !found {
+			return response.NotFound(ctx, "ad campaign not found")
+		}
+		if !owned {
+			return response.Forbidden(ctx, "you can only stop your own campaigns")
+		}
 	}
 	if err := c.repo.StopAdCampaign(ctx.Context(), id); err != nil {
 		return response.NotFound(ctx, "ad campaign not found")

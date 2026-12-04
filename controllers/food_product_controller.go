@@ -31,6 +31,17 @@ func (c *FoodProductController) CreateFoodProduct(ctx *fiber.Ctx) error {
 	// products and receive orders.
 	userID, _ := ctx.Locals("user_id").(string)
 	userType, _ := ctx.Locals("user_type").(string)
+	if userType != "admin" && foodProduct.RestaurantId == "" &&
+		(foodProduct.OutletID == nil || *foodProduct.OutletID == "") {
+		rid, oid, err := c.repo.PartnerBusiness(ctx.Context(), userID)
+		if err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "could not verify vendor status"})
+		}
+		foodProduct.RestaurantId = rid
+		if oid != "" {
+			foodProduct.OutletID = &oid
+		}
+	}
 	if userType != "admin" {
 		ok, reason, err := c.repo.VerifyVendorActive(ctx.Context(), userID, foodProduct.RestaurantId, foodProduct.OutletID)
 		if err != nil {

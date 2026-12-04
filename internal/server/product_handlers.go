@@ -137,6 +137,15 @@ func (s *Server) PatchProductsId(c *fiber.Ctx, id string) error {
 		"is_promo":          true,
 		"promo_price":       true,
 		"auto_discount_pct": true,
+		// Veg or non-veg (checked below); the partner app's switch was
+		// silently dropped before.
+		"type": true,
+		// Grocery item details from the Add / edit item form.
+		"brand":               true,
+		"unit":                true,
+		"weight":              true,
+		"low_stock_threshold": true,
+		"storage_type":        true,
 	}
 
 	sanitizedUpdates := make(map[string]interface{})
@@ -148,6 +157,9 @@ func (s *Server) PatchProductsId(c *fiber.Ctx, id string) error {
 
 	if len(sanitizedUpdates) == 0 {
 		return response.BadRequest(c, "No valid fields to update")
+	}
+	if t, ok := sanitizedUpdates["type"]; ok && t != "veg" && t != "non_veg" {
+		return response.BadRequest(c, "type must be veg or non_veg")
 	}
 
 	err := s.productRepo.PatchProduct(c.Context(), id, sanitizedUpdates)

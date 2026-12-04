@@ -7,6 +7,7 @@ import (
 	"encoding/base32"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -17,11 +18,12 @@ import (
 // DeliveryVendorRepository manages delivery fleet/agency profiles and the
 // individual riders registered under them via invite code.
 type DeliveryVendorRepository struct {
-	db *pgxpool.Pool
+	db      *pgxpool.Pool
+	rewards *FleetRewardsRepository
 }
 
 func NewDeliveryVendorRepository(db *pgxpool.Pool) *DeliveryVendorRepository {
-	return &DeliveryVendorRepository{db: db}
+	return &DeliveryVendorRepository{db: db, rewards: NewFleetRewardsRepository(db)}
 }
 
 // queryRower is satisfied by both *pgxpool.Pool and pgx.Tx, so
@@ -574,8 +576,9 @@ func (r *DeliveryVendorRepository) GetFleetKpis(ctx context.Context, vendorUserI
 // GetFleetPayoutSummary totals what the platform owes this fleet, on the same
 // delivered-trips × fee basis as DeliveryAnalyticsRepository.PayoutSummary and
 // reading the same reconciliation_config cadence, so the fleet's payout date
-// matches the one its riders see.
-func (r *DeliveryVendorRepository) GetFleetPayoutSummary(ctx context.Context, vendorUserID string) (PayoutSummary, error) {
+// matches the one its riders see. The rewards the fleet's riders earned come
+// off it: the fleet pays them.
+func (r *DeliveryVendorRepository) GetFleetPayoutSummary(ctx context.Context, vendorUserID string) (TripsPayoutSummary, error) {
 	var trips int
 	if err := r.db.QueryRow(ctx, `
 		SELECT count(*)
@@ -584,10 +587,15 @@ func (r *DeliveryVendorRepository) GetFleetPayoutSummary(ctx context.Context, ve
 		JOIN delivery_vendor_profiles dv ON dp.vendor_id = dv.id
 		WHERE dv.user_id = $1 AND lower(o.status) = 'delivered'`,
 		vendorUserID).Scan(&trips); err != nil {
-		return PayoutSummary{}, fmt.Errorf("failed to total fleet payout: %w", err)
+		return TripsPayoutSummary{}, fmt.Errorf("failed to total fleet payout: %w", err)
 	}
 
-	amount := float64(trips) * deliveryFeePerTrip
+	tripsAmount := float64(trips) * deliveryFeePerTrip
+	rewards, err := r.rewards.FleetTotal(ctx, vendorUserID)
+	if err != nil {
+		return TripsPayoutSummary{}, fmt.Errorf("failed to total fleet rewards: %w", err)
+	}
+	amount := math.Round((tripsAmount-rewards)*100) / 100
 
 	var cadence string
 	var nextRun *time.Time
@@ -610,10 +618,14 @@ func (r *DeliveryVendorRepository) GetFleetPayoutSummary(ctx context.Context, ve
 		status = "scheduled"
 	}
 
-	return PayoutSummary{
-		NextPayoutDate: date.Format("2006-01-02"),
-		Amount:         amount,
-		Status:         status,
+	return TripsPayoutSummary{
+		PayoutSummary: PayoutSummary{
+			NextPayoutDate: date.Format("2006-01-02"),
+			Amount:         amount,
+			Status:         status,
+		},
+		TripsAmount: tripsAmount,
+		Rewards:     rewards,
 	}, nil
 }
 

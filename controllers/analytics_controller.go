@@ -27,8 +27,12 @@ func (c *AnalyticsController) queryParams(ctx *fiber.Ctx) (role, timeframe strin
 
 // ProductTrends → GET /analytics/vendor/products/trending
 func (c *AnalyticsController) ProductTrends(ctx *fiber.Ctx) error {
+	uid := userID(ctx)
+	if uid == "" {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": fiber.Map{"code": "UNAUTHORIZED", "message": "Sign in"}})
+	}
 	role, tf := c.queryParams(ctx)
-	items, err := c.repo.ProductTrends(ctx.Context(), role, tf)
+	items, err := c.repo.ProductTrends(ctx.Context(), role, tf, uid)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).
 			JSON(fiber.Map{"error": fiber.Map{"code": "ANALYTICS_ERROR", "message": err.Error()}})
@@ -38,8 +42,12 @@ func (c *AnalyticsController) ProductTrends(ctx *fiber.Ctx) error {
 
 // CategoryTrends → GET /analytics/vendor/categories/trending
 func (c *AnalyticsController) CategoryTrends(ctx *fiber.Ctx) error {
+	uid := userID(ctx)
+	if uid == "" {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": fiber.Map{"code": "UNAUTHORIZED", "message": "Sign in"}})
+	}
 	role, tf := c.queryParams(ctx)
-	items, err := c.repo.CategoryTrends(ctx.Context(), role, tf)
+	items, err := c.repo.CategoryTrends(ctx.Context(), role, tf, uid)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).
 			JSON(fiber.Map{"error": fiber.Map{"code": "ANALYTICS_ERROR", "message": err.Error()}})
@@ -49,8 +57,12 @@ func (c *AnalyticsController) CategoryTrends(ctx *fiber.Ctx) error {
 
 // LowSellers → GET /analytics/vendor/products/low-sellers
 func (c *AnalyticsController) LowSellers(ctx *fiber.Ctx) error {
+	uid := userID(ctx)
+	if uid == "" {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": fiber.Map{"code": "UNAUTHORIZED", "message": "Sign in"}})
+	}
 	role, tf := c.queryParams(ctx)
-	items, err := c.repo.LowSellers(ctx.Context(), role, tf)
+	items, err := c.repo.LowSellers(ctx.Context(), role, tf, uid)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).
 			JSON(fiber.Map{"error": fiber.Map{"code": "ANALYTICS_ERROR", "message": err.Error()}})
@@ -58,12 +70,16 @@ func (c *AnalyticsController) LowSellers(ctx *fiber.Ctx) error {
 	return ctx.JSON(fiber.Map{"items": items})
 }
 
-// PayoutSummary → GET /grocery/payout-summary
+// PayoutSummary → GET /vendor/payout-summary: the caller's own payout.
 // Unlike the analytics endpoints above, the grocery datasource unwraps the
 // standard {success,data} envelope, so this returns response.Success.
 func (c *AnalyticsController) PayoutSummary(ctx *fiber.Ctx) error {
+	uid := userID(ctx)
+	if uid == "" {
+		return response.Unauthorized(ctx, "")
+	}
 	role := ctx.Query("role", "grocery")
-	summary, err := c.repo.PayoutSummary(ctx.Context(), role)
+	summary, err := c.repo.PayoutSummary(ctx.Context(), role, uid)
 	if err != nil {
 		return response.Error(ctx, fiber.StatusInternalServerError, "PAYOUT_ERROR", err.Error())
 	}
@@ -152,4 +168,23 @@ func (c *AnalyticsController) LogSearch(ctx *fiber.Ctx) error {
 		return response.Error(ctx, fiber.StatusInternalServerError, "SEARCH_LOG_ERROR", err.Error())
 	}
 	return response.Success(ctx, fiber.Map{"logged": true})
+}
+
+// Report → GET /vendor/reports/summary?role=restaurant&days=7
+// The partner's Reports screen: sales by day, earnings after Trdin's fee,
+// how customers paid, best sellers, dishes with no orders and searches.
+func (c *AnalyticsController) Report(ctx *fiber.Ctx) error {
+	uid := userID(ctx)
+	if uid == "" {
+		return response.Unauthorized(ctx, "")
+	}
+	days := ctx.QueryInt("days", 7)
+	if days != 7 && days != 30 && days != 90 {
+		return response.Error(ctx, fiber.StatusBadRequest, "BAD_DAYS", "days must be 7, 30 or 90")
+	}
+	summary, err := c.repo.Report(ctx.Context(), ctx.Query("role", "restaurant"), uid, days)
+	if err != nil {
+		return response.Error(ctx, fiber.StatusInternalServerError, "REPORT_ERROR", err.Error())
+	}
+	return response.Success(ctx, summary)
 }

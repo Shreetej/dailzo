@@ -106,7 +106,7 @@ func (s *Server) GetDeliveryKpis(c *fiber.Ctx) error {
 // ready orders with no partner assigned yet. Replaces the vendor app's
 // earlier side door of reusing the unscoped /vendor/orders list.
 func (s *Server) GetDeliveryAvailable(c *fiber.Ctx) error {
-	tasks, err := s.deliveryRepo.GetAvailableOrders(c.Context())
+	tasks, err := s.deliveryRepo.GetAvailableOrders(c.Context(), getUserIDFromContext(c))
 	if err != nil {
 		return response.InternalError(c, "Failed to fetch available orders")
 	}
@@ -122,6 +122,33 @@ func (s *Server) GetDeliveryAvailable(c *fiber.Ctx) error {
 // for the same order can't both win it. Registered manually in main.go (not
 // through the OpenAPI codegen), so this takes the plain fiber.Handler shape
 // and reads the path param itself rather than via a generated wrapper.
+// PostDeliveryAvailableSkip records that the rider passed on a request; the
+// fleet's "accepted" share counts these.
+func (s *Server) PostDeliveryAvailableSkip(c *fiber.Ctx) error {
+	userID := getUserIDFromContext(c)
+	if userID == "" {
+		return response.Unauthorized(c, "")
+	}
+	if err := s.deliveryRepo.LogRequest(c.Context(), userID, c.Params("orderId"), "skipped"); err != nil {
+		return response.InternalError(c, "Failed to skip the request")
+	}
+	return response.Success(c, fiber.Map{"message": "Skipped"})
+}
+
+// GetDeliveryTrips handles GET /delivery/trips — the rider's own finished
+// trips, newest first.
+func (s *Server) GetDeliveryTrips(c *fiber.Ctx) error {
+	userID := getUserIDFromContext(c)
+	if userID == "" {
+		return response.Unauthorized(c, "")
+	}
+	trips, err := s.deliveryRepo.RiderTrips(c.Context(), userID, c.QueryInt("limit", 100))
+	if err != nil {
+		return response.InternalError(c, "Failed to fetch trips")
+	}
+	return response.Success(c, trips)
+}
+
 func (s *Server) PostDeliveryAvailableClaim(c *fiber.Ctx) error {
 	orderId := c.Params("orderId")
 	userID := getUserIDFromContext(c)

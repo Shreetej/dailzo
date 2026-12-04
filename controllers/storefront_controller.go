@@ -127,6 +127,10 @@ func (c *StorefrontController) AddCartItem(ctx *fiber.Ctx) error {
 	if errors.As(err, &other) {
 		return response.Error(ctx, fiber.StatusConflict, "CART_OTHER_RESTAURANT", other.Restaurant)
 	}
+	var notNow *repository.DishNotAvailableError
+	if errors.As(err, &notNow) {
+		return response.Error(ctx, fiber.StatusConflict, "DISH_NOT_AVAILABLE", notNow.Error())
+	}
 	if err != nil {
 		return response.InternalError(ctx, "could not add to cart")
 	}
@@ -189,6 +193,10 @@ func (c *StorefrontController) CreateOrder(ctx *fiber.Ctx) error {
 	if err != nil {
 		if err.Error() == "cart is empty" {
 			return response.BadRequest(ctx, "cart is empty")
+		}
+		var notNow *repository.DishNotAvailableError
+		if errors.As(err, &notNow) {
+			return response.Error(ctx, fiber.StatusConflict, "DISH_NOT_AVAILABLE", notNow.Error())
 		}
 		if errors.Is(err, repository.ErrCartManyRestaurants) {
 			return response.Error(ctx, fiber.StatusConflict, "CART_MANY_RESTAURANTS", "order from one restaurant at a time")
@@ -267,12 +275,18 @@ func (c *StorefrontController) GetVendorOrders(ctx *fiber.Ctx) error {
 func (c *StorefrontController) UpdateVendorOrderStatus(ctx *fiber.Ctx) error {
 	var body struct {
 		Status string `json:"status"`
+		// The preparation time the kitchen picked when accepting (moving to
+		// preparing); optional, minutes.
+		PrepMinutes int `json:"prep_minutes"`
 	}
 	if err := ctx.BodyParser(&body); err != nil {
 		return response.BadRequest(ctx, "invalid input")
 	}
 	if body.Status == "" {
 		return response.BadRequest(ctx, "status is required")
+	}
+	if body.PrepMinutes < 0 || body.PrepMinutes > repository.MaxPrepMinutes {
+		return response.BadRequest(ctx, "prep_minutes must be between 1 and 180")
 	}
 	if !models.IsValidOrderStatus(body.Status) {
 		return response.BadRequest(ctx, "invalid status value")
@@ -292,6 +306,11 @@ func (c *StorefrontController) UpdateVendorOrderStatus(ctx *fiber.Ctx) error {
 	}
 	if err := c.repo.UpdateOrderStatus(ctx.Context(), ctx.Params("id"), body.Status); err != nil {
 		return response.InternalError(ctx, "could not update order status")
+	}
+	if body.Status == "preparing" {
+		if err := c.repo.AcceptOrder(ctx.Context(), ctx.Params("id"), body.PrepMinutes); err != nil {
+			return response.InternalError(ctx, "could not save the preparation time")
+		}
 	}
 	return response.SuccessWithMessage(ctx, "updated", nil)
 }

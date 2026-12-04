@@ -203,13 +203,16 @@ func (r *DeliveryRepository) GetActiveTask(ctx context.Context, userID string) (
 // self-assigned through assign-delivery; this is scoped to exactly the set of
 // orders that actually need a partner. Mirrors GetActiveTask's design: orders
 // is the authoritative source, not the largely-unpopulated delivery_tasks table.
-func (r *DeliveryRepository) GetAvailableOrders(ctx context.Context) ([]models.DeliveryTask, error) {
+// Requests the rider already skipped are left out for them.
+func (r *DeliveryRepository) GetAvailableOrders(ctx context.Context, riderUserID string) ([]models.DeliveryTask, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT id, COALESCE(restaurant_name,''), COALESCE(delivery_address,''), order_date
-		FROM orders
-		WHERE status = 'ready' AND delivery_person_id IS NULL
-		ORDER BY order_date ASC
-		LIMIT 50`)
+		SELECT o.id, COALESCE(o.restaurant_name,''), COALESCE(o.delivery_address,''), o.order_date
+		FROM orders o
+		WHERE o.status = 'ready' AND o.delivery_person_id IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM rider_request_log l
+		                  WHERE l.order_id = o.id AND l.rider_id = $1 AND l.action = 'skipped')
+		ORDER BY o.order_date ASC
+		LIMIT 50`, riderUserID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query available orders: %w", err)
 	}
@@ -253,7 +256,23 @@ func (r *DeliveryRepository) ClaimOrder(ctx context.Context, orderID, deliveryPe
 		INSERT INTO delivery_trace_events (id, order_id, status, actor_type, notes)
 		VALUES ($1, $2, 'accepted', 'delivery_partner', 'Order claimed by delivery partner')`,
 		GetIdToRecord("DTRC"), orderID)
+	if err := r.LogRequest(ctx, deliveryPersonID, orderID, "claimed"); err != nil {
+		return true, err
+	}
 	return true, nil
+}
+
+// LogRequest notes that a rider took ('claimed') or skipped a delivery
+// request; the fleet's "accepted" share comes from it.
+func (r *DeliveryRepository) LogRequest(ctx context.Context, riderUserID, orderID, action string) error {
+	if action != "claimed" && action != "skipped" {
+		return fmt.Errorf("unknown request action %q", action)
+	}
+	if _, err := r.db.Exec(ctx, `INSERT INTO rider_request_log (rider_id, order_id, action) VALUES ($1, $2, $3)
+		ON CONFLICT DO NOTHING`, riderUserID, orderID, action); err != nil {
+		return fmt.Errorf("log request: %w", err)
+	}
+	return nil
 }
 
 // GetTraceEvents gets delivery trace events for an order
@@ -577,4 +596,60 @@ func (r *DeliveryRepository) GetDocuments(ctx context.Context, userID string) ([
 		{Name: "Vehicle RC", Status: status(profile.VehicleNumber)},
 		{Name: "Identity Proof", Status: status(profile.Phone)},
 	}, nil
+}
+
+// RiderTrip is one delivery the rider finished (or that was cancelled after
+// they took it). Times are wall-clock values as stored.
+type RiderTrip struct {
+	OrderID     string     `json:"order_id"`
+	OrderNo     string     `json:"order_no"`
+	Status      string     `json:"status"`
+	Pickup      string     `json:"pickup"`
+	Drop        string     `json:"drop"`
+	OrderedAt   time.Time  `json:"ordered_at"`
+	PromisedAt  *time.Time `json:"promised_at,omitempty"`
+	DeliveredAt *time.Time `json:"delivered_at,omitempty"`
+	OnTime      *bool      `json:"on_time,omitempty"`
+	Earning     float64    `json:"earning"`
+	Tip         float64    `json:"tip"`
+	CashAmount  float64    `json:"order_total"`
+}
+
+// RiderTrips lists the rider's delivered and cancelled trips, newest first.
+// Earning is the flat per-trip fee the rest of the rider analytics use.
+func (r *DeliveryRepository) RiderTrips(ctx context.Context, riderUserID string, limit int) ([]RiderTrip, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := r.db.Query(ctx, `
+		SELECT o.id, o.status, COALESCE(o.restaurant_name,''), COALESCE(o.delivery_address,''), o.order_date,
+		       o.estimated_delivery_time, o.actual_delivery_time, COALESCE(o.tip, 0), COALESCE(o.total_amount, 0)
+		FROM orders o
+		WHERE o.delivery_person_id = $1 AND o.status IN ('delivered', 'cancelled')
+		ORDER BY COALESCE(o.actual_delivery_time, o.order_date) DESC
+		LIMIT $2`, riderUserID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("rider trips: %w", err)
+	}
+	defer rows.Close()
+	trips := []RiderTrip{}
+	for rows.Next() {
+		var t RiderTrip
+		if err := rows.Scan(&t.OrderID, &t.Status, &t.Pickup, &t.Drop, &t.OrderedAt,
+			&t.PromisedAt, &t.DeliveredAt, &t.Tip, &t.CashAmount); err != nil {
+			return nil, fmt.Errorf("scan rider trip: %w", err)
+		}
+		t.OrderNo = orderNo(t.OrderID)
+		if t.Status == "delivered" {
+			t.Earning = deliveryFeePerTrip
+			if t.PromisedAt != nil && t.DeliveredAt != nil {
+				on := !t.DeliveredAt.After(*t.PromisedAt)
+				t.OnTime = &on
+			}
+		} else {
+			t.Tip = 0
+		}
+		trips = append(trips, t)
+	}
+	return trips, rows.Err()
 }

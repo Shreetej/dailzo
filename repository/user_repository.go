@@ -132,7 +132,7 @@ func (r *UserRepository) GetUsers(ctx context.Context) ([]models.DisplayUser, er
 
 func (r *UserRepository) GetUserByID(ctx context.Context, id string) (*models.User, error) {
 	var user models.User
-	query := `SELECT id, username, COALESCE(email, '') AS email, mobileno, first_name, middle_name, last_name, password, user_type, address_id, profile_image_url, bio, date_of_birth, gender, created_on, last_updated_on, created_by, last_modified_by, favourite_restaurants, favourite_foods FROM users WHERE id = $1`
+	query := `SELECT id, username, COALESCE(email, '') AS email, COALESCE(mobileno, '') AS mobileno, first_name, middle_name, last_name, password, user_type, address_id, profile_image_url, bio, date_of_birth, gender, created_on, last_updated_on, created_by, last_modified_by, favourite_restaurants, favourite_foods FROM users WHERE id = $1`
 	err := r.db.QueryRow(ctx, query, id).Scan(
 		&user.ID,
 		&user.Username,
@@ -165,7 +165,7 @@ func (r *UserRepository) GetUserByID(ctx context.Context, id string) (*models.Us
 func (r *UserRepository) GetUserByEmailForLogin(ctx context.Context, email string) (*models.User, error) {
 	var user models.User
 	// Only select fields needed for login and response
-	query := `SELECT id, username, COALESCE(email, '') AS email, mobileno, first_name, last_name, password, user_type FROM users WHERE email = $1 LIMIT 1`
+	query := `SELECT id, username, COALESCE(email, '') AS email, COALESCE(mobileno, '') AS mobileno, first_name, last_name, COALESCE(password, '') AS password, user_type FROM users WHERE email = $1 LIMIT 1`
 	err := r.db.QueryRow(ctx, query, email).Scan(
 		&user.ID,
 		&user.Username,

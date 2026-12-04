@@ -19,6 +19,15 @@ func SendPasswordResetEmail(email, otp string) error {
 			"If you didn't ask to reset your password, you can ignore this email.", otp))
 }
 
+// SendStaffInviteEmail tells a new Trdin team member how to set their
+// password and sign in.
+func SendStaffInviteEmail(email, name string) error {
+	return sendMail(email, "You've been added to the Trdin team",
+		fmt.Sprintf("Hi %s,\n\nYou've been added to Trdin's support team.\n\n"+
+			"To sign in: open the Trdin Partner app, tap \"Trdin team? Sign in\", then \"Forgot password?\". "+
+			"Enter this email address (%s) to get a code and set your password.", name, email))
+}
+
 func sendMail(email, subject, body string) error {
 	from := os.Getenv("SMTP_EMAIL")
 	password := os.Getenv("SMTP_PASSWORD")

@@ -82,6 +82,8 @@ func main() {
 	// complaint and ratings screen in the app 404'd.
 	vendorSupportRepo := repository.NewVendorSupportRepository(db.DB)
 	vendorSupportController := controllers.NewVendorSupportController(vendorSupportRepo)
+	complaintCaseRepo := repository.NewComplaintCaseRepository(db.DB)
+	complaintCaseController := controllers.NewComplaintCaseController(complaintCaseRepo, vendorSupportRepo)
 
 	// Server-driven i18n: translate-on-write + admin-configurable surfaces.
 	translator := i18n.NewTranslator()
@@ -125,6 +127,9 @@ func main() {
 		media = store // a nil *Store in the interface would not compare nil
 	}
 	mediaController := controllers.NewMediaController(media)
+	// Trdin Assist: the customer chat, answered from help topics, with a
+	// hand-off to a person (agents are admins).
+	supportController := controllers.NewSupportController(repository.NewSupportRepository(db.DB), nil)
 	storefrontRepo := repository.NewStorefrontRepository(db.DB)
 	// Fees and VAT are a server-owned policy an admin edits, not constants in
 	// the mobile apps.
@@ -331,6 +336,8 @@ func main() {
 	v1.Post("/marketing/ads", jwtHandler, marketingController.CreateAdCampaign)
 	v1.Post("/marketing/ads/:id/stop", jwtHandler, marketingController.StopAdCampaign)
 	v1.Get("/marketing/ads/packs", marketingController.GetAdPacks)
+	v1.Get("/vendor/marketing/discounts", jwtHandler, marketingController.GetMyDiscounts)
+	v1.Get("/vendor/marketing/ads", jwtHandler, marketingController.GetMyAdCampaigns)
 	v1.Post("/orders/:order_id/out-of-stock", jwtHandler, marketingController.MarkOrderItemsOutOfStock)
 	v1.Get("/orders/:order_id/out-of-stock", jwtHandler, marketingController.GetOrderOutOfStockItems)
 	v1.Post("/restaurant/:restaurant_id/outlets", jwtHandler, marketingController.CreateVendorOutlet)
@@ -383,6 +390,12 @@ func main() {
 	// request-shape reconciliation with the vendor Product model is Phase 3).
 	v1.Post("/products", jwtHandler, foodProductController.CreateFoodProduct)
 	v1.Delete("/products/:id", jwtHandler, foodProductController.DeleteFoodProduct)
+	// A partner's customer choices on their own dish (Portion, Add-ons ...).
+	productOptionsController := controllers.NewProductOptionsController(storefrontRepo, foodProductRepo)
+	v1.Put("/vendor/products/order", jwtHandler, productOptionsController.SaveOrder)
+	v1.Put("/vendor/products/times", jwtHandler, productOptionsController.SaveTimes)
+	v1.Get("/vendor/products/:id/options", jwtHandler, productOptionsController.GetOptions)
+	v1.Put("/vendor/products/:id/options", jwtHandler, productOptionsController.SaveOptions)
 	v1.Post("/refunds", jwtHandler, storefrontController.CreateRefund)
 	v1.Get("/my-refunds", jwtHandler, storefrontController.GetRefunds)
 
@@ -391,11 +404,10 @@ func main() {
 	v1.Get("/analytics/vendor/categories/trending", jwtHandler, analyticsController.CategoryTrends)
 	v1.Get("/analytics/vendor/products/low-sellers", jwtHandler, analyticsController.LowSellers)
 	v1.Get("/vendor/search-demand/unmet", jwtHandler, analyticsController.UnmetDemand)
-	// /vendor/payout-summary intentionally stays on the platform-wide
-	// analyticsController.PayoutSummary (aggregate-by-role market figure,
-	// same family as the trending/low-sellers endpoints above) — it's not
-	// currently called by the app (VendorPayoutNotifier has no callers).
+	// The restaurant dashboard's payout card. Scoped to the caller's own
+	// items in delivered orders (it used to add up every restaurant).
 	v1.Get("/vendor/payout-summary", jwtHandler, analyticsController.PayoutSummary)
+	v1.Get("/vendor/reports/summary", jwtHandler, analyticsController.Report)
 	// Vendor store open/closed switch (restaurant + grocery).
 	v1.Get("/vendor/store-status", jwtHandler, analyticsController.GetStoreStatus)
 	v1.Put("/vendor/store-status", jwtHandler, analyticsController.SetStoreStatus)
@@ -447,6 +459,15 @@ func main() {
 	v1.Get("/delivery-vendor/kpis", jwtHandler, deliveryQueue.GetDeliveryVendorKpis)
 	v1.Get("/delivery-vendor/payout-summary", jwtHandler, deliveryQueue.GetDeliveryVendorPayoutSummary)
 	v1.Get("/delivery-vendor/earnings", jwtHandler, deliveryQueue.GetDeliveryVendorRiderEarnings)
+	// Best riders, each rider's scorecard, and complaints as cases.
+	fleetScoreController := controllers.NewFleetScoreController(repository.NewFleetScoreRepository(db.DB), complaintCaseRepo)
+	v1.Get("/delivery-vendor/best-riders", jwtHandler, fleetScoreController.BestRiders)
+	v1.Get("/delivery-vendor/riders/:id/score", jwtHandler, fleetScoreController.RiderScore)
+	v1.Get("/delivery-vendor/cases", jwtHandler, fleetScoreController.Cases)
+	fleetRewardsController := controllers.NewFleetRewardsController(repository.NewFleetRewardsRepository(db.DB))
+	v1.Get("/delivery-vendor/rewards", jwtHandler, fleetRewardsController.Get)
+	v1.Put("/delivery-vendor/rewards", jwtHandler, fleetRewardsController.Save)
+	v1.Get("/delivery/rewards", jwtHandler, fleetRewardsController.ForRider)
 	v1.Get("/delivery-vendor/complaints", jwtHandler, deliveryQueue.GetDeliveryVendorComplaints)
 	v1.Post("/delivery-vendor/complaints/:id/resolve", jwtHandler, deliveryQueue.PostDeliveryVendorComplaintsResolve)
 	v1.Post("/delivery-vendor/complaints/:id/escalate", jwtHandler, deliveryQueue.PostDeliveryVendorComplaintsEscalate)
@@ -468,6 +489,12 @@ func main() {
 	v1.Get("/complaints", jwtHandler, vendorSupportController.GetComplaints)
 	v1.Get("/complaints/:id", jwtHandler, vendorSupportController.GetComplaintByID)
 	v1.Patch("/complaints/:id/status", jwtHandler, vendorSupportController.UpdateComplaintStatus)
+	// Complaints as partners now answer them: refund from their payout, or ask
+	// Trdin (the support desk) to decide.
+	v1.Get("/vendor/complaints", jwtHandler, complaintCaseController.PartnerCases)
+	v1.Get("/vendor/complaints/:id", jwtHandler, complaintCaseController.PartnerCase)
+	v1.Post("/vendor/complaints/:id/refund", jwtHandler, complaintCaseController.PartnerRefund)
+	v1.Post("/vendor/complaints/:id/ask-trdin", jwtHandler, complaintCaseController.PartnerAskTrdin)
 
 	// Outlet ratings for the vendor's own outlets.
 	v1.Get("/ratings/outlets", jwtHandler, vendorSupportController.GetOutletRatings)
@@ -498,6 +525,8 @@ func main() {
 	// user_type (previously RoleMiddleware silently matched nothing).
 	v1.Get("/delivery/available", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.GetDeliveryAvailable)
 	v1.Post("/delivery/available/:orderId/claim", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.PostDeliveryAvailableClaim)
+	v1.Post("/delivery/available/:orderId/skip", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.PostDeliveryAvailableSkip)
+	v1.Get("/delivery/trips", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.GetDeliveryTrips)
 	// Live location ping -> feeds the websocket hub so /ws/delivery/track/:orderId
 	// actually pushes something (see PostDeliveryLocation doc comment).
 	v1.Post("/delivery/location", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.PostDeliveryLocation)
@@ -538,6 +567,44 @@ func main() {
 	v1.Post("/uploads", jwtHandler, uploadController.Upload)
 	// Product and catalog pictures, public and cached for a year.
 	v1.Get("/media/*", mediaController.Get)
+	// Trdin Assist chat (customer) and the support queue (agents).
+	v1.Get("/support/chat", jwtHandler, supportController.GetChat)
+	v1.Get("/support/chat/messages", jwtHandler, supportController.GetChatMessages)
+	v1.Post("/support/chat/messages", jwtHandler, supportController.PostChatMessage)
+	v1.Post("/support/chat/order", jwtHandler, supportController.PostChatOrder)
+	v1.Post("/support/chat/handoff", jwtHandler, supportController.PostHandOff)
+	v1.Get("/admin/support/chats", jwtHandler, middleware.AdminOnly(), supportController.AgentQueue)
+	v1.Get("/admin/support/chats/:id", jwtHandler, middleware.AdminOnly(), supportController.AgentChat)
+	v1.Post("/admin/support/chats/:id/claim", jwtHandler, middleware.AdminOnly(), supportController.AgentClaim)
+	v1.Post("/admin/support/chats/:id/messages", jwtHandler, middleware.AdminOnly(), supportController.AgentReply)
+	v1.Post("/admin/support/chats/:id/resolve", jwtHandler, middleware.AdminOnly(), supportController.AgentResolve)
+
+	// The support desk: agents, supervisors and admin share these. Staff checks
+	// the account is on the team (and still active); Lead is supervisors and
+	// admin.
+	desk := controllers.NewSupportDeskController(repository.NewSupportDeskRepository(db.DB))
+	v1.Get("/desk/me", jwtHandler, desk.Staff, desk.Me)
+	v1.Put("/desk/me/status", jwtHandler, desk.Staff, desk.SetStatus)
+	v1.Get("/desk/cases", jwtHandler, desk.Staff, desk.Cases)
+	v1.Get("/desk/cases/:id", jwtHandler, desk.Staff, desk.Case)
+	v1.Post("/desk/cases/:id/take", jwtHandler, desk.Staff, desk.Take)
+	v1.Post("/desk/cases/:id/decide", jwtHandler, desk.Staff, desk.Decide)
+	v1.Post("/desk/cases/:id/send-to-admin", jwtHandler, desk.Staff, desk.SendToAdmin)
+	v1.Post("/desk/cases/:id/reassign", jwtHandler, desk.Staff, desk.Lead, desk.Reassign)
+	v1.Get("/desk/overview", jwtHandler, desk.Staff, desk.Lead, desk.Overview)
+	v1.Get("/desk/team", jwtHandler, desk.Staff, desk.Lead, desk.Team)
+	v1.Get("/desk/chats", jwtHandler, desk.Staff, supportController.AgentQueue)
+	v1.Get("/desk/chats/:id", jwtHandler, desk.Staff, supportController.AgentChat)
+	v1.Post("/desk/chats/:id/claim", jwtHandler, desk.Staff, supportController.AgentClaim)
+	v1.Post("/desk/chats/:id/messages", jwtHandler, desk.Staff, supportController.AgentReply)
+	v1.Post("/desk/chats/:id/resolve", jwtHandler, desk.Staff, supportController.AgentResolve)
+	v1.Post("/desk/chats/:id/send-to-admin", jwtHandler, desk.Staff, desk.ChatToAdmin)
+	v1.Post("/admin/support/team", jwtHandler, middleware.AdminOnly(), desk.AddStaff)
+	v1.Patch("/admin/support/team/:id", jwtHandler, middleware.AdminOnly(), desk.UpdateStaff)
+	v1.Put("/admin/support/settings", jwtHandler, middleware.AdminOnly(), desk.SaveSettings)
+	adminHome := controllers.NewAdminHomeController(repository.NewAdminHomeRepository(db.DB))
+	v1.Get("/admin/today", jwtHandler, middleware.AdminOnly(), adminHome.Today)
+	v1.Get("/admin/partners/:id/summary", jwtHandler, middleware.AdminOnly(), adminHome.Partner)
 	v1.Post("/vendor/register", jwtHandler, registrationController.RegisterVendor)
 	v1.Get("/vendor/registration", jwtHandler, registrationController.GetVendorRegistration)
 	// All of these previously had no auth at all — any caller could read or
@@ -550,6 +617,11 @@ func main() {
 	v1.Put("/restaurant/:restaurant_id/payment", jwtHandler, registrationController.UpdatePaymentInfo)
 	v1.Put("/restaurant/:restaurant_id/complete", jwtHandler, registrationController.CompleteRegistration)
 	v1.Get("/restaurant/:restaurant_id/outlets", jwtHandler, registrationController.GetVendorOutlets)
+	v1.Get("/vendor/outlets", jwtHandler, registrationController.MyOutlets)
+	v1.Patch("/vendor/outlets/:id", jwtHandler, registrationController.UpdateMyOutlet)
+	v1.Post("/vendor/outlets", jwtHandler, registrationController.CreateMyOutlet)
+	v1.Get("/vendor/business", jwtHandler, registrationController.MyBusiness)
+	v1.Patch("/vendor/business", jwtHandler, registrationController.UpdateMyBusiness)
 	// Must be registered before /restaurant/:restaurant_id below — Fiber
 	// matches routes in registration order, so "mine" would otherwise be
 	// captured as a :restaurant_id path param instead of hitting this route.

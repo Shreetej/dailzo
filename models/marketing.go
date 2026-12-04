@@ -20,6 +20,9 @@ type DiscountCampaign struct {
 	StartDate     string  `json:"start_date"`
 	EndDate       *string `json:"end_date"`
 	Status        string  `json:"status"` // active | upcoming | inactive
+	// Read-only: orders placed with this code and the discount they got.
+	Uses  int     `json:"uses"`
+	Given float64 `json:"given"`
 }
 
 // AdCampaign is a vendor ad campaign (quick pack or custom listing ad).

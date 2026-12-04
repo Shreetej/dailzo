@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -17,11 +18,12 @@ import (
 // used and noted — the demand signals (peak hours, zones, trips, earnings) are
 // all real.
 type DeliveryAnalyticsRepository struct {
-	db *pgxpool.Pool
+	db      *pgxpool.Pool
+	rewards *FleetRewardsRepository
 }
 
 func NewDeliveryAnalyticsRepository(db *pgxpool.Pool) *DeliveryAnalyticsRepository {
-	return &DeliveryAnalyticsRepository{db: db}
+	return &DeliveryAnalyticsRepository{db: db, rewards: NewFleetRewardsRepository(db)}
 }
 
 const (
@@ -300,7 +302,7 @@ func (r *DeliveryAnalyticsRepository) Recommendations(ctx context.Context, partn
 	if isOnline != nil && !*isOnline {
 		out = append(out, DeliveryRecommendation{
 			ID: "rec-online", Title: "Go online", Type: "availability", Priority: "high",
-			Message: "You're offline — go online to start receiving delivery requests.",
+			Message:  "You're offline — go online to start receiving delivery requests.",
 			CtaRoute: "/delivery",
 		})
 	}
@@ -309,14 +311,14 @@ func (r *DeliveryAnalyticsRepository) Recommendations(ctx context.Context, partn
 	if len(ins.BestShifts) > 0 {
 		out = append(out, DeliveryRecommendation{
 			ID: "rec-shift", Title: "Ride your peak shift", Type: "earnings", Priority: "medium",
-			Message: fmt.Sprintf("Your busiest window is %s — be online then to maximise trips.", ins.BestShifts[0]),
+			Message:  fmt.Sprintf("Your busiest window is %s — be online then to maximise trips.", ins.BestShifts[0]),
 			CtaRoute: "/delivery/earnings",
 		})
 	}
 	if len(ins.BestZones) > 0 {
 		out = append(out, DeliveryRecommendation{
 			ID: "rec-zone", Title: "Work your best zone", Type: "earnings", Priority: "low",
-			Message: fmt.Sprintf("%s is where you complete the most deliveries — position there between orders.", ins.BestZones[0]),
+			Message:  fmt.Sprintf("%s is where you complete the most deliveries — position there between orders.", ins.BestZones[0]),
 			CtaRoute: "/delivery/earnings",
 		})
 	}
@@ -324,15 +326,22 @@ func (r *DeliveryAnalyticsRepository) Recommendations(ctx context.Context, partn
 }
 
 // PayoutSummary returns the partner's pending payout (lifetime delivered trips ×
-// fee), dated to the next reconciliation run.
-func (r *DeliveryAnalyticsRepository) PayoutSummary(ctx context.Context, partnerID string) (PayoutSummary, error) {
+// fee, plus the rewards their fleet gave them), dated to the next
+// reconciliation run.
+func (r *DeliveryAnalyticsRepository) PayoutSummary(ctx context.Context, partnerID string) (TripsPayoutSummary, error) {
 	var trips int
 	if err := r.db.QueryRow(ctx, `
 		SELECT count(*) FROM orders
 		WHERE delivery_person_id = $1 AND lower(status) = 'delivered'`, partnerID).Scan(&trips); err != nil {
-		return PayoutSummary{}, err
+		return TripsPayoutSummary{}, err
 	}
-	amount := float64(trips) * deliveryFeePerTrip
+	tripsAmount := float64(trips) * deliveryFeePerTrip
+	// Rewards from the rider's fleet are paid on top of their trips.
+	rewards, err := r.rewards.RiderTotal(ctx, partnerID)
+	if err != nil {
+		return TripsPayoutSummary{}, fmt.Errorf("rider rewards: %w", err)
+	}
+	amount := math.Round((tripsAmount+rewards)*100) / 100
 
 	var cadence string
 	var nextRun *time.Time
@@ -352,7 +361,11 @@ func (r *DeliveryAnalyticsRepository) PayoutSummary(ctx context.Context, partner
 	if amount > 0 {
 		status = "scheduled"
 	}
-	return PayoutSummary{NextPayoutDate: date.Format("2006-01-02"), Amount: amount, Status: status}, nil
+	return TripsPayoutSummary{
+		PayoutSummary: PayoutSummary{NextPayoutDate: date.Format("2006-01-02"), Amount: amount, Status: status},
+		TripsAmount:   tripsAmount,
+		Rewards:       rewards,
+	}, nil
 }
 
 // SetOnline persists the partner's online/offline switch on delivery_profiles.
@@ -373,6 +386,16 @@ func (r *DeliveryAnalyticsRepository) SetOnline(ctx context.Context, partnerID s
 	}
 	if online && tag.RowsAffected() == 0 {
 		return errors.New("your delivery registration is still pending approval")
+	}
+	// Each online stretch is kept for the fleet's "hours online".
+	if online {
+		_, err = r.db.Exec(ctx, `INSERT INTO rider_online_sessions (rider_id)
+			SELECT $1::varchar WHERE NOT EXISTS (SELECT 1 FROM rider_online_sessions WHERE rider_id = $1::varchar AND ended_on IS NULL)`, partnerID)
+	} else {
+		_, err = r.db.Exec(ctx, `UPDATE rider_online_sessions SET ended_on = localtimestamp WHERE rider_id = $1 AND ended_on IS NULL`, partnerID)
+	}
+	if err != nil {
+		return fmt.Errorf("record online time: %w", err)
 	}
 	return nil
 }

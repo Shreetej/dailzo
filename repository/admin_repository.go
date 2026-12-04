@@ -315,6 +315,36 @@ func (r *AdminRepository) GetPartners(ctx context.Context) ([]models.Partner, er
 	}
 	rows.Close()
 
+	// Get restaurant partners (no city column; orders are food orders only)
+	restaurantQuery := `
+		SELECT r.id, 'restaurant' as type, r.name, coalesce(r.phone_number, ''), coalesce(r.email, ''), '' as city,
+			CASE WHEN r.is_active THEN 'active' ELSE 'inactive' END as status,
+			r.kyc_status, coalesce(r.rating, 0),
+			(SELECT count(*) FROM orders o WHERE o.restaurant_id = r.id AND o.cart_type = 'food')::int,
+			0 as total_trips, r.created_on
+		FROM restaurants r
+		ORDER BY r.created_on DESC`
+
+	rows, err = r.db.Query(ctx, restaurantQuery)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query restaurant partners: %w", err)
+	}
+
+	for rows.Next() {
+		var p models.Partner
+		err := rows.Scan(
+			&p.ID, &p.Type, &p.Name, &p.Phone, &p.Email, &p.City,
+			&p.Status, &p.KYCStatus, &p.Rating, &p.TotalOrders,
+			&p.TotalTrips, &p.JoinedOn,
+		)
+		if err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("failed to scan restaurant partner: %w", err)
+		}
+		partners = append(partners, p)
+	}
+	rows.Close()
+
 	// Get delivery vendor (fleet/agency) partners
 	deliveryVendorQuery := `
 		SELECT id, 'delivery_vendor' as type, company_name as name, phone, email, city,

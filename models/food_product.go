@@ -39,6 +39,10 @@ type FoodProduct struct {
 	Unit          *string  `json:"unit,omitempty" db:"unit"`
 	Weight        *float64 `json:"weight,omitempty" db:"weight"`
 	ShelfLifeDays *int     `json:"shelf_life_days,omitempty" db:"shelf_life_days"`
+	// When customers can order it (nil: whenever the shop is open), and
+	// whether they can right now. Filled for the partner's menu.
+	AvailableTimes    *DishTimes `json:"available_times"`
+	*DishAvailability `json:",omitempty"`
 }
 
 type DisplayFoodProductsWithVariants struct {
