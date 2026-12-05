@@ -31,8 +31,8 @@ func (r *AdminRepository) GetApprovals(ctx context.Context) ([]models.Approval, 
 	query := `
 		SELECT id, entity_type, entity_id, status, submitted_at, reviewed_at,
 			reviewed_by, COALESCE(notes, ''), documents
-		FROM approvals
-		WHERE status = 'pending'
+		FROM approvals a
+		WHERE status = 'pending' AND ` + approvalLive + `
 		ORDER BY submitted_at ASC`
 
 	rows, err := r.db.Query(ctx, query)
@@ -106,7 +106,7 @@ func (r *AdminRepository) Approve(ctx context.Context, id, notes, reviewerID str
 
 	// Get approval details first
 	var entityType, entityID string
-	query := `SELECT entity_type, entity_id FROM approvals WHERE id = $1 AND status = 'pending'`
+	query := `SELECT entity_type, entity_id FROM approvals a WHERE id = $1 AND status = 'pending' AND ` + approvalLive
 	err = tx.QueryRow(ctx, query, id).Scan(&entityType, &entityID)
 	if err == pgx.ErrNoRows {
 		return errors.New("approval not found or already processed")
@@ -191,6 +191,14 @@ func (r *AdminRepository) syncVendorRegistrationStatus(ctx context.Context, tx p
 	if err != nil {
 		return fmt.Errorf("failed to sync vendor registration status: %w", err)
 	}
+	// A restaurant's own screens read their state from its registration.
+	if entityType == "restaurant" {
+		if _, err := tx.Exec(ctx, `UPDATE restaurant_registrations
+			SET payload = jsonb_set(payload, '{account_status}', to_jsonb($1::text)), last_updated_on = $2
+			WHERE id = $3`, status, now, entityID); err != nil {
+			return fmt.Errorf("failed to sync restaurant registration status: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -204,7 +212,7 @@ func (r *AdminRepository) Reject(ctx context.Context, id, notes, reviewerID stri
 
 	// Get approval details first
 	var entityType, entityID string
-	query := `SELECT entity_type, entity_id FROM approvals WHERE id = $1 AND status = 'pending'`
+	query := `SELECT entity_type, entity_id FROM approvals a WHERE id = $1 AND status = 'pending' AND ` + approvalLive
 	err = tx.QueryRow(ctx, query, id).Scan(&entityType, &entityID)
 	if err == pgx.ErrNoRows {
 		return errors.New("approval not found or already processed")
@@ -596,105 +604,32 @@ func (r *AdminRepository) GetInvestigation(ctx context.Context, id string) (*mod
 // GetPlatformKpis gets platform-wide KPIs
 func (r *AdminRepository) GetPlatformKpis(ctx context.Context) (*models.AdminKpis, error) {
 	kpis := &models.AdminKpis{}
-
-	// Orders today
-	ordersQuery := `
-		SELECT
-			COUNT(*) as total_orders,
-			COALESCE(SUM(total_amount), 0) as total_revenue,
-			COALESCE(AVG(total_amount), 0) as avg_order_value
-		FROM orders
-		WHERE DATE(order_date) = CURRENT_DATE`
-
-	r.db.QueryRow(ctx, ordersQuery).Scan(
-		&kpis.TotalOrdersToday, &kpis.TotalRevenueToday, &kpis.AvgOrderValue,
-	)
-
-	// Yesterday's orders for growth calculation
+	// Today and yesterday are the market's days, the same as Reports.
+	tz := models.MarketLocation().String()
+	const day = `((o.created_on AT TIME ZONE current_setting('TimeZone')) AT TIME ZONE $1)::date`
 	var yesterdayOrders int
-	yesterdayQuery := `SELECT COUNT(*) FROM orders WHERE DATE(order_date) = CURRENT_DATE - INTERVAL '1 day'`
-	r.db.QueryRow(ctx, yesterdayQuery).Scan(&yesterdayOrders)
-
+	err := r.db.QueryRow(ctx, `WITH today AS (SELECT (now() AT TIME ZONE $1)::date AS d)
+SELECT
+  (SELECT count(*) FROM orders o, today WHERE `+day+` = today.d)::int,
+  (SELECT coalesce(sum(o.total_amount), 0) FROM orders o, today WHERE `+day+` = today.d)::float8,
+  (SELECT coalesce(avg(o.total_amount), 0) FROM orders o, today WHERE `+day+` = today.d)::float8,
+  (SELECT count(*) FROM orders o, today WHERE `+day+` = today.d - 1)::int,
+  (SELECT count(*) FROM delivery_profiles WHERE is_online)::int,
+  (SELECT count(*) FROM grocery_profiles WHERE is_active)::int,
+  (SELECT count(*) FROM restaurants WHERE is_active)::int,
+  (SELECT count(*) FROM complaints WHERE status IN ('open', 'investigating'))::int,
+  (SELECT count(*) FROM approvals a WHERE a.status = 'pending' AND `+approvalLive+`)::int,
+  (SELECT count(*) FROM onboarding_leads WHERE last_active_at < CURRENT_DATE - INTERVAL '3 days')::int`, tz).Scan(
+		&kpis.TotalOrdersToday, &kpis.TotalRevenueToday, &kpis.AvgOrderValue, &yesterdayOrders,
+		&kpis.ActiveDeliveryPartners, &kpis.ActiveGroceryStores, &kpis.ActiveRestaurants,
+		&kpis.OpenComplaints, &kpis.PendingApprovals, &kpis.StalledOnboardings)
+	if err != nil {
+		return nil, fmt.Errorf("platform kpis: %w", err)
+	}
 	if yesterdayOrders > 0 {
 		kpis.OrderGrowthPct = float64(kpis.TotalOrdersToday-yesterdayOrders) / float64(yesterdayOrders) * 100
 	}
-
-	// Active delivery partners
-	deliveryQuery := `SELECT COUNT(*) FROM delivery_profiles WHERE is_online = true`
-	r.db.QueryRow(ctx, deliveryQuery).Scan(&kpis.ActiveDeliveryPartners)
-
-	// Active grocery stores
-	groceryQuery := `SELECT COUNT(*) FROM grocery_profiles WHERE is_active = true`
-	r.db.QueryRow(ctx, groceryQuery).Scan(&kpis.ActiveGroceryStores)
-
-	// Open complaints
-	complaintsQuery := `SELECT COUNT(*) FROM complaints WHERE status IN ('open', 'investigating')`
-	r.db.QueryRow(ctx, complaintsQuery).Scan(&kpis.OpenComplaints)
-
-	// Pending approvals
-	approvalsQuery := `SELECT COUNT(*) FROM approvals WHERE status = 'pending'`
-	r.db.QueryRow(ctx, approvalsQuery).Scan(&kpis.PendingApprovals)
-
-	// Stalled onboardings
-	onboardingQuery := `SELECT COUNT(*) FROM onboarding_leads WHERE last_active_at < CURRENT_DATE - INTERVAL '3 days'`
-	r.db.QueryRow(ctx, onboardingQuery).Scan(&kpis.StalledOnboardings)
-
 	return kpis, nil
-}
-
-// GetOnboardingLeads gets incomplete onboarding registrations
-func (r *AdminRepository) GetOnboardingLeads(ctx context.Context) ([]models.OnboardingLead, error) {
-	query := `
-		SELECT id, entity_type, name, email, phone, city, last_step, total_steps,
-			step_completed, last_active_at, days_since_start, potential_loss,
-			notifications_sent, last_notification_at, source, created_at
-		FROM onboarding_leads
-		WHERE step_completed < total_steps
-		ORDER BY potential_loss DESC, days_since_start DESC`
-
-	rows, err := r.db.Query(ctx, query)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query onboarding leads: %w", err)
-	}
-	defer rows.Close()
-
-	var leads []models.OnboardingLead
-	for rows.Next() {
-		var lead models.OnboardingLead
-		err := rows.Scan(
-			&lead.ID, &lead.EntityType, &lead.Name, &lead.Email, &lead.Phone,
-			&lead.City, &lead.LastStep, &lead.TotalSteps, &lead.StepCompleted,
-			&lead.LastActiveAt, &lead.DaysSinceStart, &lead.PotentialLoss,
-			&lead.NotificationsSent, &lead.LastNotificationAt, &lead.Source,
-			&lead.CreatedAt,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan onboarding lead: %w", err)
-		}
-		leads = append(leads, lead)
-	}
-
-	return leads, nil
-}
-
-// NotifyLead sends a notification to an onboarding lead
-func (r *AdminRepository) NotifyLead(ctx context.Context, id, channel, message string) error {
-	// Update notification count
-	query := `
-		UPDATE onboarding_leads
-		SET notifications_sent = notifications_sent + 1,
-			last_notification_at = $1
-		WHERE id = $2`
-
-	_, err := r.db.Exec(ctx, query, time.Now(), id)
-	if err != nil {
-		return fmt.Errorf("failed to update notification count: %w", err)
-	}
-
-	// In production, you'd integrate with SMS/Email/Push service here
-	// based on the channel parameter
-
-	return nil
 }
 
 // ordersFilterForPartner returns the SQL WHERE fragment (and its single $1

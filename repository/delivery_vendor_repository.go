@@ -163,89 +163,6 @@ func (r *DeliveryVendorRepository) GetSuspendedRiders(ctx context.Context, vendo
 	return r.queryRidersByCondition(ctx, vendorUserID, "dp.is_active = false AND dp.kyc_status = 'verified'")
 }
 
-// SuspendRider deactivates a currently-approved rider (kicking them offline
-// immediately too) and logs the suspension in partner_suspensions —
-// reusing the same table platform admin suspensions already use, scoped by
-// ownership rather than an admin role.
-func (r *DeliveryVendorRepository) SuspendRider(ctx context.Context, vendorUserID, riderID, reason string) error {
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer tx.Rollback(ctx)
-
-	var inFlightOrders int
-	if err := tx.QueryRow(ctx, `
-		SELECT COUNT(*) FROM orders
-		WHERE delivery_person_id = $1 AND status IN ('partner_assigned', 'picked_up')`,
-		riderID,
-	).Scan(&inFlightOrders); err != nil {
-		return fmt.Errorf("failed to check rider's in-progress deliveries: %w", err)
-	}
-	if inFlightOrders > 0 {
-		return errors.New("rider has an in-progress delivery — reassign the order before suspending")
-	}
-
-	tag, err := tx.Exec(ctx, `
-		UPDATE delivery_profiles
-		SET is_active = false, is_online = false, last_updated_on = $1
-		WHERE id = $2
-		  AND vendor_id = (SELECT id FROM delivery_vendor_profiles WHERE user_id = $3)
-		  AND is_active = true`,
-		time.Now(), riderID, vendorUserID)
-	if err != nil {
-		return fmt.Errorf("failed to suspend rider: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return errors.New("rider not found, not part of your fleet, or not currently active")
-	}
-
-	suspensionID := GetIdToRecord("SUSP")
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO partner_suspensions (id, partner_id, partner_type, reason, suspended_by, suspended_on)
-		VALUES ($1, $2, 'delivery', $3, $4, $5)`,
-		suspensionID, riderID, reason, vendorUserID, time.Now(),
-	); err != nil {
-		return fmt.Errorf("failed to log suspension: %w", err)
-	}
-
-	return tx.Commit(ctx)
-}
-
-// ReinstateRider reactivates a rider this vendor previously suspended.
-func (r *DeliveryVendorRepository) ReinstateRider(ctx context.Context, vendorUserID, riderID string) error {
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer tx.Rollback(ctx)
-
-	tag, err := tx.Exec(ctx, `
-		UPDATE delivery_profiles
-		SET is_active = true, last_updated_on = $1
-		WHERE id = $2
-		  AND vendor_id = (SELECT id FROM delivery_vendor_profiles WHERE user_id = $3)
-		  AND is_active = false AND kyc_status = 'verified'`,
-		time.Now(), riderID, vendorUserID)
-	if err != nil {
-		return fmt.Errorf("failed to reinstate rider: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return errors.New("rider not found, not part of your fleet, or not currently suspended")
-	}
-
-	if _, err := tx.Exec(ctx, `
-		UPDATE partner_suspensions
-		SET reinstated_on = $1, reinstated_by = $2
-		WHERE partner_id = $3 AND partner_type = 'delivery' AND reinstated_on IS NULL`,
-		time.Now(), vendorUserID, riderID,
-	); err != nil {
-		return fmt.Errorf("failed to update suspension record: %w", err)
-	}
-
-	return tx.Commit(ctx)
-}
-
 // reviewRider flips a rider's status, but ONLY if riderID's vendor_id
 // actually belongs to vendorUserID — prevents one fleet from
 // approving/rejecting another fleet's riders by guessing an id. Also mirrors
@@ -394,7 +311,9 @@ func (r *DeliveryVendorRepository) ResolveComplaint(ctx context.Context, vendorU
 
 	now := time.Now()
 	var existingNotes string
-	_ = r.db.QueryRow(ctx, `SELECT COALESCE(resolution_notes, '') FROM complaints WHERE id = $1`, complaintID).Scan(&existingNotes)
+	if err := r.db.QueryRow(ctx, `SELECT COALESCE(resolution_notes, '') FROM complaints WHERE id = $1`, complaintID).Scan(&existingNotes); err != nil {
+		return fmt.Errorf("read complaint notes: %w", err)
+	}
 	combined := existingNotes
 	if combined != "" {
 		combined += "\n"
@@ -404,13 +323,21 @@ func (r *DeliveryVendorRepository) ResolveComplaint(ctx context.Context, vendorU
 	tag, err := r.db.Exec(ctx, `
 		UPDATE complaints
 		SET status = 'resolved', resolved_on = $1, resolved_by = $2, resolution_notes = $3, last_updated_on = $1
-		WHERE id = $4 AND status != 'resolved'`,
+		WHERE id = $4
+		  -- Only a complaint about the delivery, still with the fleet: not
+		  -- one sent to Trdin, taken by a support agent, or about the food
+		  -- (the store's), and never one already closed.
+		  AND status IN ('open', 'investigating')
+		  AND NOT needs_admin
+		  AND assigned_agent_id IS NULL
+		  AND (culprit IN ('rider', 'fleet')
+		       OR (coalesce(culprit, '') = '' AND complaint_type IN ('delivery_delay', 'rude_behavior')))`,
 		now, vendorUserID, combined, complaintID)
 	if err != nil {
 		return fmt.Errorf("failed to resolve complaint: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return errors.New("complaint not found or already resolved")
+		return errors.New("this complaint isn't the fleet's to close: it's closed, with Trdin, or not about the delivery")
 	}
 	return nil
 }
@@ -431,7 +358,9 @@ func (r *DeliveryVendorRepository) EscalateComplaint(ctx context.Context, vendor
 
 	now := time.Now()
 	var existingNotes string
-	_ = r.db.QueryRow(ctx, `SELECT COALESCE(resolution_notes, '') FROM complaints WHERE id = $1`, complaintID).Scan(&existingNotes)
+	if err := r.db.QueryRow(ctx, `SELECT COALESCE(resolution_notes, '') FROM complaints WHERE id = $1`, complaintID).Scan(&existingNotes); err != nil {
+		return fmt.Errorf("read complaint notes: %w", err)
+	}
 	combined := existingNotes
 	if combined != "" {
 		combined += "\n"
@@ -595,26 +524,33 @@ func (r *DeliveryVendorRepository) GetFleetPayoutSummary(ctx context.Context, ve
 	if err != nil {
 		return TripsPayoutSummary{}, fmt.Errorf("failed to total fleet rewards: %w", err)
 	}
-	amount := math.Round((tripsAmount-rewards)*100) / 100
+	// Refunds charged to the fleet (complaints and orders Trdin cancelled)
+	// come out of its payout, and Trdin may hold the payout.
+	var refunds float64
+	var held bool
+	if err := r.db.QueryRow(ctx, `WITH f AS (SELECT id FROM delivery_vendor_profiles WHERE user_id = $1)
+		SELECT (SELECT coalesce(sum(c.refund_amount),0) FROM complaints c
+		    WHERE c.refund_paid_by = 'fleet' AND c.refund_payer_id IN (SELECT id FROM f))::float8
+		  + (SELECT coalesce(sum(o.refund_amount),0) FROM orders o
+		    WHERE o.refund_paid_by = 'fleet' AND o.refund_payer_id IN (SELECT id FROM f))::float8,
+		  EXISTS (SELECT 1 FROM partner_actions a WHERE a.partner_type = 'fleet'
+		    AND a.partner_id IN (SELECT id FROM f) AND a.action = 'hold_payouts' AND `+liveActionSQL+`)`,
+		vendorUserID).Scan(&refunds, &held); err != nil {
+		return TripsPayoutSummary{}, fmt.Errorf("failed to total fleet refunds: %w", err)
+	}
+	refunds = math.Round(refunds*100) / 100
+	amount := math.Round((tripsAmount-rewards-refunds)*100) / 100
 
-	var cadence string
-	var nextRun *time.Time
-	_ = r.db.QueryRow(ctx, `SELECT cadence, next_run_on FROM reconciliation_config LIMIT 1`).Scan(&cadence, &nextRun)
-
-	var date time.Time
-	switch {
-	case nextRun != nil:
-		date = *nextRun
-	case cadence == "weekly":
-		date = time.Now().AddDate(0, 0, 7)
-	case cadence == "monthly":
-		date = time.Now().AddDate(0, 1, 0)
-	default:
-		date = time.Now().AddDate(0, 0, 1)
+	date, err := nextPayoutDate(ctx, r.db)
+	if err != nil {
+		return TripsPayoutSummary{}, err
 	}
 
 	status := "pending"
-	if amount > 0 {
+	switch {
+	case held:
+		status = "on_hold"
+	case amount > 0:
 		status = "scheduled"
 	}
 
@@ -626,6 +562,7 @@ func (r *DeliveryVendorRepository) GetFleetPayoutSummary(ctx context.Context, ve
 		},
 		TripsAmount: tripsAmount,
 		Rewards:     rewards,
+		Refunds:     refunds,
 	}, nil
 }
 

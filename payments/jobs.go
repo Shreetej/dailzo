@@ -24,16 +24,36 @@ func NextRun(from time.Time, cadence string, hour int) time.Time {
 	}
 }
 
-// periodStart returns the window start for the cadence ending at `end`.
-func periodStart(end time.Time, cadence string) time.Time {
+// ReconWindow is the period a reconciliation run covers: whole market days
+// ending at the start of today in loc. A daily run at 02:00 therefore checks
+// all of yesterday, not the 24 hours before it fired, so every payment falls
+// in exactly one run whatever time the run happens.
+func ReconWindow(now time.Time, cadence string, loc *time.Location) (start, end time.Time) {
+	if loc == nil {
+		loc = models.MarketLocation()
+	}
+	n := now.In(loc)
+	end = time.Date(n.Year(), n.Month(), n.Day(), 0, 0, 0, 0, loc)
 	switch cadence {
 	case "weekly":
-		return end.AddDate(0, 0, -7)
+		start = end.AddDate(0, 0, -7)
 	case "monthly":
-		return end.AddDate(0, -1, 0)
+		start = end.AddDate(0, -1, 0)
 	default:
-		return end.AddDate(0, 0, -1)
+		start = end.AddDate(0, 0, -1)
 	}
+	return start, end
+}
+
+// ReconLocation is the zone a reconciliation config names, or the market's
+// when it names none or one this server doesn't know.
+func ReconLocation(tz string) *time.Location {
+	if tz != "" {
+		if loc, err := time.LoadLocation(tz); err == nil {
+			return loc
+		}
+	}
+	return models.MarketLocation()
 }
 
 // StartReconciliationScheduler runs reconciliation on the configured cadence
@@ -48,19 +68,25 @@ func StartReconciliationScheduler(ctx context.Context, repo *repository.PaymentV
 			return
 		case now := <-tick.C:
 			cfg, err := repo.GetReconConfig(ctx)
-			if err != nil || !cfg.Enabled {
+			if err != nil {
+				log.Error().Err(err).Msg("reconciliation config read failed")
 				continue
 			}
+			if !cfg.Enabled {
+				continue
+			}
+			loc := ReconLocation(cfg.Timezone)
+			local := now.In(loc)
 			if cfg.NextRunOn == nil {
-				next := NextRun(now, cfg.Cadence, cfg.RunAtHour)
-				_ = repo.TouchReconConfigRun(ctx, now, next)
+				if terr := repo.TouchReconConfigRun(ctx, now, NextRun(local, cfg.Cadence, cfg.RunAtHour)); terr != nil {
+					log.Error().Err(terr).Msg("reconciliation schedule save failed")
+				}
 				continue
 			}
 			if now.Before(*cfg.NextRunOn) {
 				continue
 			}
-			end := now
-			start := periodStart(end, cfg.Cadence)
+			start, end := ReconWindow(now, cfg.Cadence, loc)
 			run, rerr := repo.RunReconciliation(ctx, cfg.Cadence, start, end)
 			if rerr != nil {
 				log.Error().Err(rerr).Msg("reconciliation run failed")
@@ -68,7 +94,9 @@ func StartReconciliationScheduler(ctx context.Context, repo *repository.PaymentV
 				log.Info().Str("run", run.ID).Float64("discrepancy", run.DiscrepancyTotal).
 					Int("unmatched", run.UnmatchedCount).Msg("reconciliation completed")
 			}
-			_ = repo.TouchReconConfigRun(ctx, now, NextRun(now, cfg.Cadence, cfg.RunAtHour))
+			if terr := repo.TouchReconConfigRun(ctx, now, NextRun(local, cfg.Cadence, cfg.RunAtHour)); terr != nil {
+				log.Error().Err(terr).Msg("reconciliation schedule save failed")
+			}
 		}
 	}
 }
@@ -87,6 +115,7 @@ func StartStatusPollBackstop(ctx context.Context, repo *repository.PaymentV2Repo
 		case <-tick.C:
 			stuck, err := repo.ListStuck(ctx, stuckAfter)
 			if err != nil {
+				log.Error().Err(err).Msg("poll backstop: list stuck payments failed")
 				continue
 			}
 			for _, p := range stuck {
@@ -96,17 +125,24 @@ func StartStatusPollBackstop(ctx context.Context, repo *repository.PaymentV2Repo
 				}
 				status, perr := gw.Poll(ctx, p.GatewayTxnID)
 				if perr != nil {
+					log.Warn().Err(perr).Str("payment", p.ID).Msg("poll backstop: gateway poll failed")
 					continue
 				}
 				switch status {
 				case models.StatusCaptured:
-					_, _ = repo.Transition(ctx, p.ID, models.StatusCaptured, repository.TransitionOpts{
+					if _, terr := repo.Transition(ctx, p.ID, models.StatusCaptured, repository.TransitionOpts{
 						EventType: models.EntryCapture, CaptureAmount: p.Amount,
 						LedgerEntry: models.EntryCapture, LedgerDir: models.DirCredit,
-					})
+					}); terr != nil {
+						log.Error().Err(terr).Str("payment", p.ID).Msg("poll backstop: capture failed")
+						continue
+					}
 					log.Info().Str("payment", p.ID).Msg("poll backstop: converged to captured")
 				case models.StatusFailed:
-					_, _ = repo.Transition(ctx, p.ID, models.StatusFailed, repository.TransitionOpts{EventType: models.EntryAdjustment})
+					if _, terr := repo.Transition(ctx, p.ID, models.StatusFailed, repository.TransitionOpts{EventType: models.EntryAdjustment}); terr != nil {
+						log.Error().Err(terr).Str("payment", p.ID).Msg("poll backstop: fail transition failed")
+						continue
+					}
 					log.Info().Str("payment", p.ID).Msg("poll backstop: converged to failed")
 				}
 			}

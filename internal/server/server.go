@@ -21,6 +21,7 @@ type Server struct {
 	groceryRepo        *repository.GroceryRepository
 	adminRepo          *repository.AdminRepository
 	otpRepo            *repository.OTPRepository
+	throttle           *repository.AuthThrottle
 	hub                *ws.Hub
 	store              *storage.Store // nil when object storage isn't configured
 }
@@ -35,6 +36,7 @@ func NewServer(
 	groceryRepo *repository.GroceryRepository,
 	adminRepo *repository.AdminRepository,
 	otpRepo *repository.OTPRepository,
+	throttle *repository.AuthThrottle,
 	hub *ws.Hub,
 	store *storage.Store,
 ) api.ServerInterface {
@@ -47,6 +49,7 @@ func NewServer(
 		groceryRepo:        groceryRepo,
 		adminRepo:          adminRepo,
 		otpRepo:            otpRepo,
+		throttle:           throttle,
 		hub:                hub,
 		store:              store,
 	}

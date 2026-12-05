@@ -20,29 +20,11 @@ func NewRegistrationController(repo *repository.RegistrationRepository) *Registr
 	return &RegistrationController{repo: repo}
 }
 
-// POST /vendor/register — unified onboarding submit for restaurant/grocery/
-// delivery partners. Persists the full profile payload keyed by the JWT user.
+// POST /vendor/register — the old one-page joining forms. Partners now join
+// in steps (/join/*), checked against their country's rules; an app still
+// sending the old form is told to update.
 func (c *RegistrationController) RegisterVendor(ctx *fiber.Ctx) error {
-	userID, _ := ctx.Locals("user_id").(string)
-	if userID == "" {
-		return response.Unauthorized(ctx, "")
-	}
-	var payload map[string]interface{}
-	if err := ctx.BodyParser(&payload); err != nil {
-		return response.BadRequest(ctx, "invalid input")
-	}
-	userType, _ := payload["user_type"].(string)
-	if userType == "" {
-		userType = "vendor"
-	}
-	if err := c.repo.SaveVendorRegistration(ctx.Context(), userID, userType, payload); err != nil {
-		if errors.Is(err, repository.ErrInviteCodeRequired) || errors.Is(err, repository.ErrInvalidInviteCode) ||
-			errors.Is(err, repository.ErrInvalidKYCDocument) {
-			return response.BadRequest(ctx, err.Error())
-		}
-		return response.InternalError(ctx, "could not save registration")
-	}
-	return response.Success(ctx, fiber.Map{"registration_completed": true, "user_type": userType})
+	return response.Error(ctx, fiber.StatusGone, "UPDATE_APP", "Update the Trdin Partner app to finish signing up")
 }
 
 // GET /vendor/registration — returns the caller's onboarding submission and

@@ -16,10 +16,15 @@ var ErrOutletNotFound = errors.New("outlet not found")
 // ErrInvalidOutlet is returned for outlet changes that can't be saved.
 var ErrInvalidOutlet = errors.New("invalid outlet")
 
+// myRegistrations are the restaurant ids the user registered, leaving out
+// any that name a restaurant someone else created.
+const myRegistrations = `SELECT rr.id FROM restaurant_registrations rr WHERE rr.user_id = $1
+  AND NOT EXISTS (SELECT 1 FROM restaurants rs WHERE rs.id = rr.id AND trim(coalesce(rs.created_by, '')) <> trim($1))`
+
 // ownsOutlet: the outlet's restaurant was created by the user, or the user
 // registered it.
 const ownsOutlet = `(vo.restaurant_id IN (SELECT id FROM restaurants WHERE trim(created_by) = trim($1))
-  OR vo.restaurant_id IN (SELECT id FROM restaurant_registrations WHERE user_id = $1))`
+  OR vo.restaurant_id IN (` + myRegistrations + `))`
 
 // MyOutlets returns the partner's outlets in the Partner app's Outlet shape,
 // with the restaurant's name.
@@ -193,7 +198,8 @@ func (r *RegistrationRepository) CreateMyOutlet(ctx context.Context, userID stri
 SELECT id FROM (
   SELECT trim(id) AS id, created_on FROM restaurants WHERE trim(created_by) = trim($1)
   UNION ALL
-  SELECT trim(id), created_on FROM restaurant_registrations WHERE user_id = $1
+  SELECT trim(id), created_on FROM restaurant_registrations
+  WHERE id IN (`+myRegistrations+`)
 ) x ORDER BY created_on LIMIT 1`, userID).Scan(&restaurantID)
 	if err != nil {
 		return "", ErrOutletNotFound

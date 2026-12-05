@@ -5,6 +5,7 @@ import (
 	"dailzo/models"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -153,27 +154,68 @@ func (r *PaymentV2Repository) Transition(ctx context.Context, paymentID, toStatu
 	return *cur, nil
 }
 
-// SetCODCollected records driver cash collection (delivery app).
-func (r *PaymentV2Repository) SetCODCollected(ctx context.Context, paymentID, driverID string) (models.PaymentV2, error) {
-	p, err := r.Transition(ctx, paymentID, models.StatusCODCollected, TransitionOpts{
-		EventType: models.EntryCODCollect, LedgerEntry: models.EntryCODCollect, LedgerDir: models.DirCredit,
-	})
+// ErrNotOrderRider is returned when someone other than the order's rider (or
+// Trdin) tries to record its cash.
+var ErrNotOrderRider = errors.New("only the order's rider can record its cash")
+
+// PendingCOD is the order's cash payment still to be collected, or nil.
+func (r *PaymentV2Repository) PendingCOD(ctx context.Context, orderID string) (*models.PaymentV2, error) {
+	rows, err := r.db.Query(ctx, selectPaymentSQL+` WHERE order_id=$1 AND is_cod AND status=$2 ORDER BY created_on DESC LIMIT 1`,
+		orderID, models.StatusCODPending)
 	if err != nil {
-		return p, err
+		return nil, fmt.Errorf("pending cash payment: %w", err)
 	}
-	// CaptureAmount wasn't set (COD amount is the full order amount); backfill
-	// ledger + captured from the payment amount, and stamp collector.
-	now := time.Now()
-	_, _ = r.db.Exec(ctx, `UPDATE payments SET cod_collected_by=$1, cod_collected_at=$2,
-		amount_captured=amount WHERE id=$3`, driverID, now, paymentID)
-	_, _ = r.db.Exec(ctx, `UPDATE payment_ledger SET amount=(SELECT amount FROM payments WHERE id=$1)
-		WHERE payment_id=$1 AND entry_type=$2 AND amount=0`, paymentID, models.EntryCODCollect)
-	if fresh, ferr := r.GetByID(ctx, paymentID); ferr == nil && fresh != nil {
-		return *fresh, nil
+	p, err := collectOnePayment(rows)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
 	}
-	p.CODCollectedBy = driverID
-	p.CODCollectedAt = &now
+	if err != nil {
+		return nil, fmt.Errorf("pending cash payment: %w", err)
+	}
 	return p, nil
+}
+
+// SetCODCollected records that the rider took the order's cash: the payment
+// moves to cod_collected, the full amount is captured and written to the
+// ledger, and the rider and time are stamped. Only the rider carrying the
+// order may do it, or Trdin (byAdmin) on the rider's behalf.
+func (r *PaymentV2Repository) SetCODCollected(ctx context.Context, paymentID, collectorID string, byAdmin bool) (models.PaymentV2, error) {
+	cur, err := r.GetByID(ctx, paymentID)
+	if err != nil {
+		return models.PaymentV2{}, fmt.Errorf("load payment: %w", err)
+	}
+	if !cur.IsCOD {
+		return models.PaymentV2{}, fmt.Errorf("payment %s is not cash on delivery", paymentID)
+	}
+	if !byAdmin {
+		var rider string
+		if err := r.db.QueryRow(ctx, `SELECT coalesce(delivery_person_id, '') FROM orders WHERE id = $1`, cur.OrderID).
+			Scan(&rider); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return models.PaymentV2{}, fmt.Errorf("load order rider: %w", err)
+		}
+		if rider == "" || rider != collectorID {
+			return models.PaymentV2{}, ErrNotOrderRider
+		}
+	}
+	// A retry after the cash was recorded changes nothing.
+	if cur.Status == models.StatusCODCollected {
+		return *cur, nil
+	}
+	if _, err := r.Transition(ctx, paymentID, models.StatusCODCollected, TransitionOpts{
+		EventType: models.EntryCODCollect, LedgerEntry: models.EntryCODCollect, LedgerDir: models.DirCredit,
+		CaptureAmount: cur.Amount - cur.AmountCaptured,
+	}); err != nil {
+		return models.PaymentV2{}, err
+	}
+	if _, err := r.db.Exec(ctx, `UPDATE payments SET cod_collected_by = $1, cod_collected_at = now() WHERE id = $2`,
+		collectorID, paymentID); err != nil {
+		return models.PaymentV2{}, fmt.Errorf("stamp cash collector: %w", err)
+	}
+	fresh, err := r.GetByID(ctx, paymentID)
+	if err != nil {
+		return models.PaymentV2{}, fmt.Errorf("reload payment: %w", err)
+	}
+	return *fresh, nil
 }
 
 // SetCODReconciled marks a collected COD payment reconciled.
@@ -190,7 +232,10 @@ func (r *PaymentV2Repository) SetCODReconciled(ctx context.Context, paymentID st
 
 // GetByID returns a payment.
 func (r *PaymentV2Repository) GetByID(ctx context.Context, id string) (*models.PaymentV2, error) {
-	rows, _ := r.db.Query(ctx, selectPaymentSQL+` WHERE id=$1`, id)
+	rows, err := r.db.Query(ctx, selectPaymentSQL+` WHERE id=$1`, id)
+	if err != nil {
+		return nil, err
+	}
 	return collectOnePayment(rows)
 }
 
@@ -269,8 +314,16 @@ func (r *PaymentV2Repository) UpdateReconConfig(ctx context.Context, cadence str
 	default:
 		return models.ReconciliationConfig{}, fmt.Errorf("invalid cadence %q (daily|weekly|monthly)", cadence)
 	}
+	if hour < 0 || hour > 23 {
+		return models.ReconciliationConfig{}, fmt.Errorf("run_at_hour must be 0-23, got %d", hour)
+	}
+	if _, err := time.LoadLocation(tz); tz == "" || err != nil {
+		return models.ReconciliationConfig{}, fmt.Errorf("unknown timezone %q", tz)
+	}
+	// next_run_on is cleared so the scheduler plans the next run under the
+	// new settings instead of keeping one worked out under the old ones.
 	_, err := r.db.Exec(ctx, `UPDATE reconciliation_config
-		SET cadence=$1, run_at_hour=$2, timezone=$3, enabled=$4, updated_on=NOW()
+		SET cadence=$1, run_at_hour=$2, timezone=$3, enabled=$4, next_run_on=NULL, updated_on=NOW()
 		WHERE id='RECFG_SINGLETON'`, cadence, hour, tz, enabled)
 	if err != nil {
 		return models.ReconciliationConfig{}, err
@@ -294,26 +347,35 @@ func (r *PaymentV2Repository) RunReconciliation(ctx context.Context, cadence str
 		return run, err
 	}
 
-	// Ledger settled = card/wallet captures − refunds within window.
-	_ = r.db.QueryRow(ctx, `SELECT COALESCE(SUM(CASE WHEN direction='credit' THEN amount ELSE -amount END),0)
-		FROM payment_ledger WHERE entry_type IN ('capture','refund') AND occurred_on >= $1 AND occurred_on < $2`,
-		start, end).Scan(&run.GatewaySettledTotal)
-	// COD collected within window.
-	_ = r.db.QueryRow(ctx, `SELECT COALESCE(SUM(amount),0) FROM payment_ledger
-		WHERE entry_type='cod_collect' AND occurred_on >= $1 AND occurred_on < $2`, start, end).
-		Scan(&run.CODCollectedTotal)
-	// Expected = captured − refunded on the payments themselves (prepaid) in window.
-	_ = r.db.QueryRow(ctx, `SELECT COALESCE(SUM(amount_captured-amount_refunded),0)
-		FROM payments WHERE is_cod=false AND last_updated_on >= $1 AND last_updated_on < $2
-		AND status IN ('captured','partially_refunded','refunded')`, start, end).Scan(&run.ExpectedTotal)
-
+	// A run that can't read its numbers is marked failed, not completed
+	// with zeros.
+	fail := func(err error) (models.ReconciliationRun, error) {
+		run.Status = "failed"
+		if _, uerr := r.db.Exec(ctx, `UPDATE reconciliation_runs SET status='failed', completed_on=$1 WHERE id=$2`,
+			time.Now(), run.ID); uerr != nil {
+			return run, fmt.Errorf("%w (and marking the run failed: %v)", err, uerr)
+		}
+		return run, err
+	}
 	var matched, unmatched int
-	_ = r.db.QueryRow(ctx, `SELECT count(*) FROM payments
-		WHERE last_updated_on >= $1 AND last_updated_on < $2 AND status IN ('captured','cod_reconciled','partially_refunded','refunded')`,
-		start, end).Scan(&matched)
-	_ = r.db.QueryRow(ctx, `SELECT count(*) FROM payments
-		WHERE last_updated_on >= $1 AND last_updated_on < $2 AND status IN ('processing','pending_3ds','cod_pending','cod_collected')`,
-		start, end).Scan(&unmatched)
+	// Ledger settled = card/wallet captures − refunds within window; COD
+	// collected within window; expected = captured − refunded on the prepaid
+	// payments themselves; matched and still-open payments.
+	if err := r.db.QueryRow(ctx, `SELECT
+		(SELECT COALESCE(SUM(CASE WHEN direction='credit' THEN amount ELSE -amount END),0)
+		   FROM payment_ledger WHERE entry_type IN ('capture','refund') AND occurred_on >= $1 AND occurred_on < $2)::float8,
+		(SELECT COALESCE(SUM(amount),0) FROM payment_ledger
+		   WHERE entry_type='cod_collect' AND occurred_on >= $1 AND occurred_on < $2)::float8,
+		(SELECT COALESCE(SUM(amount_captured-amount_refunded),0) FROM payments
+		   WHERE is_cod=false AND last_updated_on >= $1 AND last_updated_on < $2
+		   AND status IN ('captured','partially_refunded','refunded'))::float8,
+		(SELECT count(*) FROM payments WHERE last_updated_on >= $1 AND last_updated_on < $2
+		   AND status IN ('captured','cod_reconciled','partially_refunded','refunded'))::int,
+		(SELECT count(*) FROM payments WHERE last_updated_on >= $1 AND last_updated_on < $2
+		   AND status IN ('processing','pending_3ds','cod_pending','cod_collected'))::int`, start, end).
+		Scan(&run.GatewaySettledTotal, &run.CODCollectedTotal, &run.ExpectedTotal, &matched, &unmatched); err != nil {
+		return fail(fmt.Errorf("reconciliation totals: %w", err))
+	}
 
 	run.MatchedCount = matched
 	run.UnmatchedCount = unmatched
@@ -326,7 +388,10 @@ func (r *PaymentV2Repository) RunReconciliation(ctx context.Context, cadence str
 		matched_count=$5, unmatched_count=$6, completed_on=$7 WHERE id=$8`,
 		run.ExpectedTotal, run.GatewaySettledTotal, run.CODCollectedTotal, run.DiscrepancyTotal,
 		matched, unmatched, now, run.ID)
-	return run, err
+	if err != nil {
+		return fail(fmt.Errorf("save reconciliation run: %w", err))
+	}
+	return marketRun(run), nil
 }
 
 // TouchReconConfigRun stamps last/next run times after a scheduled run.
@@ -357,9 +422,26 @@ func (r *PaymentV2Repository) ListReconRuns(ctx context.Context, limit int) ([]m
 			&x.MatchedCount, &x.UnmatchedCount, &x.CreatedOn, &x.CompletedOn); err != nil {
 			return nil, err
 		}
-		out = append(out, x)
+		out = append(out, marketRun(x))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
+}
+
+// marketRun puts a run's times in the market's zone, so the dates admin
+// reads are the market days the run covered.
+func marketRun(x models.ReconciliationRun) models.ReconciliationRun {
+	loc := models.MarketLocation()
+	x.PeriodStart = x.PeriodStart.In(loc)
+	x.PeriodEnd = x.PeriodEnd.In(loc)
+	x.CreatedOn = x.CreatedOn.In(loc)
+	if x.CompletedOn != nil {
+		t := x.CompletedOn.In(loc)
+		x.CompletedOn = &t
+	}
+	return x
 }
 
 // ── Invoices (ZATCA scaffold) ────────────────────────────────────────────────
@@ -476,4 +558,82 @@ func collectOnePayment(rows pgx.Rows) (*models.PaymentV2, error) {
 		return nil, pgx.ErrNoRows
 	}
 	return scanPayment(rows)
+}
+
+// PaymentOrder is what payments need to know about an order: whose it is,
+// which rider carries it, and what it costs.
+type PaymentOrder struct {
+	ID, CustomerID, RiderID, Method string
+	Total                           float64
+}
+
+// IsCash reports whether the customer chose to pay cash on delivery.
+func (o PaymentOrder) IsCash() bool {
+	m := strings.ToLower(strings.TrimSpace(o.Method))
+	return m == models.MethodCOD || strings.Contains(m, "cash")
+}
+
+// CanSee reports whether a user may see this order's payments and invoices:
+// the customer who placed it, the rider carrying it, or admin.
+func (o PaymentOrder) CanSee(userID, userType string) bool {
+	if userID == "" {
+		return false
+	}
+	return userType == "admin" || userID == o.CustomerID || (o.RiderID != "" && userID == o.RiderID)
+}
+
+// OrderForPayment reads the order a payment is for.
+func (r *PaymentV2Repository) OrderForPayment(ctx context.Context, orderID string) (PaymentOrder, error) {
+	o := PaymentOrder{ID: orderID}
+	err := r.db.QueryRow(ctx, `SELECT coalesce(user_id, ''), coalesce(delivery_person_id, ''),
+		coalesce(payment_method, ''), total_amount::float8 FROM orders WHERE id = $1`, orderID).
+		Scan(&o.CustomerID, &o.RiderID, &o.Method, &o.Total)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return o, ErrOrderNotFound
+	}
+	if err != nil {
+		return o, fmt.Errorf("read order %s: %w", orderID, err)
+	}
+	return o, nil
+}
+
+// LivePayment is the order's payment that hasn't failed or been dropped, if
+// any: an order is paid once, so asking again returns this one.
+func (r *PaymentV2Repository) LivePayment(ctx context.Context, orderID string) (*models.PaymentV2, error) {
+	list, err := r.ListByOrder(ctx, orderID)
+	if err != nil {
+		return nil, fmt.Errorf("list payments of %s: %w", orderID, err)
+	}
+	for i := range list {
+		switch list[i].Status {
+		case models.StatusFailed, models.StatusExpired, models.StatusVoided, models.StatusCancelled:
+			continue
+		}
+		return &list[i], nil
+	}
+	return nil, nil
+}
+
+// StartCOD records a cash-on-delivery payment for the order's full total,
+// waiting for the rider to collect it. It does nothing when the order
+// already has a live payment, and returns that one.
+func (r *PaymentV2Repository) StartCOD(ctx context.Context, o PaymentOrder, idemKey string) (models.PaymentV2, error) {
+	if live, err := r.LivePayment(ctx, o.ID); err != nil {
+		return models.PaymentV2{}, err
+	} else if live != nil {
+		return *live, nil
+	}
+	p, err := r.Create(ctx, models.PaymentV2{
+		OrderID: o.ID, UserID: o.CustomerID, Method: models.MethodCOD, Gateway: models.GatewayCOD,
+		Currency: "SAR", Amount: o.Total, Status: models.StatusCreated, IsCOD: true,
+		IdempotencyKey: idemKey,
+	})
+	if err != nil {
+		return models.PaymentV2{}, err
+	}
+	out, err := r.Transition(ctx, p.ID, models.StatusCODPending, TransitionOpts{EventType: "authorize"})
+	if err != nil {
+		return models.PaymentV2{}, fmt.Errorf("mark %s cash pending: %w", p.ID, err)
+	}
+	return out, nil
 }

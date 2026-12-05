@@ -24,6 +24,9 @@ func (c *FoodProductController) CreateFoodProduct(ctx *fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid input"})
 	}
 
+	if foodProduct.Price < 0 || (foodProduct.PromoPrice != nil && *foodProduct.PromoPrice < 0) {
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "prices can't be below zero"})
+	}
 	// Admins can create/manage products on any vendor's behalf; everyone else
 	// must own the target restaurant/outlet AND have cleared admin approval.
 	// Previously there was no check at all here, so a vendor whose

@@ -1,6 +1,13 @@
 package controllers
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"log"
+	"os"
+
 	"dailzo/pkg/response"
 	"dailzo/repository"
 
@@ -110,23 +117,6 @@ func (c *AnalyticsController) AdminUnmetDemand(ctx *fiber.Ctx) error {
 	return response.Success(ctx, items)
 }
 
-type adminNotifyUnmetDemandReq struct {
-	Query string `json:"query"`
-}
-
-// AdminNotifyUnmetDemand → POST /admin/search-demand/unmet/notify
-func (c *AnalyticsController) AdminNotifyUnmetDemand(ctx *fiber.Ctx) error {
-	var req adminNotifyUnmetDemandReq
-	if err := ctx.BodyParser(&req); err != nil || req.Query == "" {
-		return response.BadRequest(ctx, "query is required")
-	}
-	adminID, _ := ctx.Locals("user_id").(string)
-	if err := c.repo.NotifyUnmetDemand(ctx.Context(), req.Query, adminID); err != nil {
-		return response.Error(ctx, fiber.StatusInternalServerError, "ANALYTICS_ERROR", err.Error())
-	}
-	return response.SuccessWithMessage(ctx, "Vendors notified", nil)
-}
-
 // GetStoreStatus → GET /vendor/store-status
 func (c *AnalyticsController) GetStoreStatus(ctx *fiber.Ctx) error {
 	userID, _ := ctx.Locals("user_id").(string)
@@ -164,10 +154,26 @@ func (c *AnalyticsController) LogSearch(ctx *fiber.Ctx) error {
 	if err := ctx.BodyParser(&body); err != nil {
 		return response.Error(ctx, fiber.StatusBadRequest, "BAD_REQUEST", "invalid body")
 	}
-	if err := c.repo.LogSearch(ctx.Context(), userID, body.Query, body.City, body.Kind, body.ResultCount); err != nil {
-		return response.Error(ctx, fiber.StatusInternalServerError, "SEARCH_LOG_ERROR", err.Error())
+	err := c.repo.LogSearch(ctx.Context(), userID, searcherKey(userID, ctx.IP()), body.Query, body.City, body.Kind, body.ResultCount)
+	if errors.Is(err, repository.ErrBadSearchLog) {
+		return response.BadRequest(ctx, "not a search")
+	}
+	if err != nil {
+		log.Printf("search log: %v", err)
+		return response.InternalError(ctx, "could not log the search")
 	}
 	return response.Success(ctx, fiber.Map{"logged": true})
+}
+
+// searcherKey names who made a search: their account when signed in, else
+// a keyed hash of their address, so the address itself is never stored.
+func searcherKey(userID, ip string) string {
+	if userID != "" {
+		return "u:" + userID
+	}
+	mac := hmac.New(sha256.New, []byte(os.Getenv("JWT_SECRET")))
+	mac.Write([]byte("search-log\x00" + ip))
+	return "a:" + hex.EncodeToString(mac.Sum(nil))[:32]
 }
 
 // Report → GET /vendor/reports/summary?role=restaurant&days=7

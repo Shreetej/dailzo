@@ -1,6 +1,9 @@
 package controllers
 
 import (
+	"errors"
+	"log"
+
 	"dailzo/models"
 	"dailzo/payments"
 	"dailzo/pkg/response"
@@ -39,40 +42,56 @@ func (c *PaymentV2Controller) CreatePayment(ctx *fiber.Ctx) error {
 	if err := ctx.BodyParser(&req); err != nil {
 		return response.Error(ctx, fiber.StatusBadRequest, "BAD_REQUEST", "invalid body")
 	}
-	if req.Amount <= 0 || req.Method == "" {
-		return response.Error(ctx, fiber.StatusBadRequest, "BAD_REQUEST", "amount and method required")
+	if req.Method == "" || req.OrderID == "" {
+		return response.Error(ctx, fiber.StatusBadRequest, "BAD_REQUEST", "order_id and method required")
 	}
-	if req.Currency == "" {
-		req.Currency = "SAR"
-	}
+	req.Currency = "SAR"
 	idemKey := ctx.Get("Idempotency-Key")
 	if idemKey == "" {
 		idemKey = req.ClientIdempotencyKey
 	}
 	userID, _ := ctx.Locals("user_id").(string)
 
-	// Idempotency: replay the same result for a repeated key.
+	// Only the customer who placed the order pays for it, and always the
+	// order's own total: the amount the app sends is not trusted.
+	order, err := c.repo.OrderForPayment(ctx.Context(), req.OrderID)
+	if errors.Is(err, repository.ErrOrderNotFound) {
+		return response.Error(ctx, fiber.StatusNotFound, "NOT_FOUND", "order not found")
+	}
+	if err != nil {
+		log.Printf("create payment: %v", err)
+		return response.InternalError(ctx, "could not read the order")
+	}
+	if order.CustomerID == "" || order.CustomerID != userID {
+		return response.Forbidden(ctx, "you can only pay for your own orders")
+	}
+	req.Amount = order.Total
+
+	// An order is paid once: asking again returns the payment it already has.
+	live, err := c.repo.LivePayment(ctx.Context(), order.ID)
+	if err != nil {
+		log.Printf("create payment: %v", err)
+		return response.InternalError(ctx, "could not read the order's payments")
+	}
+	if live != nil {
+		return response.Success(ctx, live)
+	}
+	// Idempotency: replay the same result for a repeated key, the caller's own.
 	if idemKey != "" {
 		if existing, err := c.repo.GetByIdempotencyKey(ctx.Context(), idemKey); err == nil && existing != nil {
+			if existing.UserID != userID || existing.OrderID != order.ID {
+				return response.Error(ctx, fiber.StatusConflict, "IDEMPOTENCY_KEY_USED", "this key was used for another payment")
+			}
 			return response.Success(ctx, existing)
 		}
 	}
 
-	// COD — no gateway; order is created elsewhere, payment awaits delivery.
+	// COD — no gateway; the rider collects the cash on delivery.
 	if req.Method == models.MethodCOD {
-		p, err := c.repo.Create(ctx.Context(), models.PaymentV2{
-			OrderID: req.OrderID, UserID: userID, Method: models.MethodCOD,
-			Gateway: models.GatewayCOD, Currency: req.Currency, Amount: req.Amount,
-			Status: models.StatusCreated, IsCOD: true, IdempotencyKey: idemKey,
-			ClientIdempotencyKey: req.ClientIdempotencyKey,
-		})
+		out, err := c.repo.StartCOD(ctx.Context(), order, idemKey)
 		if err != nil {
-			return response.Error(ctx, fiber.StatusInternalServerError, "CREATE_FAILED", err.Error())
-		}
-		out, err := c.repo.Transition(ctx.Context(), p.ID, models.StatusCODPending,
-			repository.TransitionOpts{EventType: "authorize"})
-		if err != nil {
-			return response.Error(ctx, fiber.StatusInternalServerError, "COD_FAILED", err.Error())
+			log.Printf("create cod payment for %s: %v", order.ID, err)
+			return response.InternalError(ctx, "could not record the cash payment")
 		}
 		return response.Success(ctx, out)
 	}
@@ -144,8 +163,31 @@ func (c *PaymentV2Controller) generateInvoice(ctx *fiber.Ctx, p models.PaymentV2
 	})
 }
 
-// GetOrderInvoices returns invoices for an order.
+// canSeeOrder answers 404 (not found) or 403 unless the caller is the
+// order's customer, its rider or admin; ok is true when they may see it.
+func (c *PaymentV2Controller) canSeeOrder(ctx *fiber.Ctx, orderID string) (bool, error) {
+	userID, _ := ctx.Locals("user_id").(string)
+	userType, _ := ctx.Locals("user_type").(string)
+	order, err := c.repo.OrderForPayment(ctx.Context(), orderID)
+	if errors.Is(err, repository.ErrOrderNotFound) {
+		return false, response.Error(ctx, fiber.StatusNotFound, "NOT_FOUND", "order not found")
+	}
+	if err != nil {
+		log.Printf("payments: %v", err)
+		return false, response.InternalError(ctx, "could not read the order")
+	}
+	if !order.CanSee(userID, userType) {
+		return false, response.Forbidden(ctx, "this isn't your order")
+	}
+	return true, nil
+}
+
+// GetOrderInvoices returns invoices for an order, to its customer, its
+// rider or admin.
 func (c *PaymentV2Controller) GetOrderInvoices(ctx *fiber.Ctx) error {
+	if ok, err := c.canSeeOrder(ctx, ctx.Params("orderId")); !ok {
+		return err
+	}
 	invs, err := c.repo.GetInvoicesByOrder(ctx.Context(), ctx.Params("orderId"))
 	if err != nil {
 		return response.Error(ctx, fiber.StatusInternalServerError, "INVOICE_FAILED", err.Error())
@@ -160,6 +202,9 @@ func (c *PaymentV2Controller) GetPayment(ctx *fiber.Ctx) error {
 	if err != nil || p == nil {
 		return response.Error(ctx, fiber.StatusNotFound, "NOT_FOUND", "payment not found")
 	}
+	if ok, err := c.canSeeOrder(ctx, p.OrderID); !ok {
+		return err
+	}
 	return response.Success(ctx, p)
 }
 
@@ -168,6 +213,9 @@ func (c *PaymentV2Controller) ListPayments(ctx *fiber.Ctx) error {
 	orderID := ctx.Query("order_id")
 	if orderID == "" {
 		return response.Error(ctx, fiber.StatusBadRequest, "BAD_REQUEST", "order_id required")
+	}
+	if ok, err := c.canSeeOrder(ctx, orderID); !ok {
+		return err
 	}
 	list, err := c.repo.ListByOrder(ctx.Context(), orderID)
 	if err != nil {
@@ -179,7 +227,11 @@ func (c *PaymentV2Controller) ListPayments(ctx *fiber.Ctx) error {
 // CODCollect marks driver cash collection (delivery app).
 func (c *PaymentV2Controller) CODCollect(ctx *fiber.Ctx) error {
 	driverID, _ := ctx.Locals("user_id").(string)
-	p, err := c.repo.SetCODCollected(ctx.Context(), ctx.Params("id"), driverID)
+	userType, _ := ctx.Locals("user_type").(string)
+	p, err := c.repo.SetCODCollected(ctx.Context(), ctx.Params("id"), driverID, userType == "admin")
+	if errors.Is(err, repository.ErrNotOrderRider) {
+		return response.Forbidden(ctx, err.Error())
+	}
 	if err != nil {
 		return response.Error(ctx, fiber.StatusBadRequest, "COD_COLLECT_FAILED", err.Error())
 	}
@@ -202,7 +254,8 @@ type refundReq struct {
 }
 
 // Refund issues a full/partial refund (the only way to reduce a charge —
-// we never raise a second/higher charge).
+// we never raise a second/higher charge). Admin only: the route is behind
+// middleware.AdminOnly, and customers ask for refunds through complaints.
 func (c *PaymentV2Controller) Refund(ctx *fiber.Ctx) error {
 	var req refundReq
 	if err := ctx.BodyParser(&req); err != nil {
@@ -218,10 +271,12 @@ func (c *PaymentV2Controller) Refund(ctx *fiber.Ctx) error {
 	// Gateway refund for prepaid (COD refunds are handled operationally / cash).
 	if !p.IsCOD {
 		gw := c.gateways[p.Gateway]
-		if gw != nil {
-			if _, rerr := gw.Refund(ctx.Context(), p.GatewayTxnID, req.Amount); rerr != nil {
-				return response.Error(ctx, fiber.StatusBadGateway, "REFUND_FAILED", rerr.Error())
-			}
+		if gw == nil {
+			return response.Error(ctx, fiber.StatusServiceUnavailable, "NO_GATEWAY",
+				"the gateway that took this payment isn't set up, so the money can't be returned")
+		}
+		if _, rerr := gw.Refund(ctx.Context(), p.GatewayTxnID, req.Amount); rerr != nil {
+			return response.Error(ctx, fiber.StatusBadGateway, "REFUND_FAILED", rerr.Error())
 		}
 	}
 	newRefunded := p.AmountRefunded + req.Amount
@@ -315,7 +370,7 @@ func (c *PaymentV2Controller) GetReconConfig(ctx *fiber.Ctx) error {
 
 type reconConfigReq struct {
 	Cadence   string `json:"cadence"` // daily|weekly|monthly
-	RunAtHour int    `json:"run_at_hour"`
+	RunAtHour *int   `json:"run_at_hour"`
 	Timezone  string `json:"timezone"`
 	Enabled   *bool  `json:"enabled"`
 }
@@ -326,7 +381,15 @@ func (c *PaymentV2Controller) UpdateReconConfig(ctx *fiber.Ctx) error {
 	if err := ctx.BodyParser(&req); err != nil {
 		return response.Error(ctx, fiber.StatusBadRequest, "BAD_REQUEST", "invalid body")
 	}
-	cur, _ := c.repo.GetReconConfig(ctx.Context())
+	cur, err := c.repo.GetReconConfig(ctx.Context())
+	if err != nil {
+		return response.Error(ctx, fiber.StatusInternalServerError, "CONFIG_FAILED", "Could not read the reconciliation settings")
+	}
+	// A field left out keeps its current value.
+	hour := cur.RunAtHour
+	if req.RunAtHour != nil {
+		hour = *req.RunAtHour
+	}
 	if req.Cadence == "" {
 		req.Cadence = cur.Cadence
 	}
@@ -337,7 +400,7 @@ func (c *PaymentV2Controller) UpdateReconConfig(ctx *fiber.Ctx) error {
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
-	cfg, err := c.repo.UpdateReconConfig(ctx.Context(), req.Cadence, req.RunAtHour, req.Timezone, enabled)
+	cfg, err := c.repo.UpdateReconConfig(ctx.Context(), req.Cadence, hour, req.Timezone, enabled)
 	if err != nil {
 		return response.Error(ctx, fiber.StatusBadRequest, "CONFIG_FAILED", err.Error())
 	}
@@ -356,15 +419,11 @@ func (c *PaymentV2Controller) ListReconRuns(ctx *fiber.Ctx) error {
 // RunReconNow triggers an immediate reconciliation for the current cadence
 // window (ops/testing).
 func (c *PaymentV2Controller) RunReconNow(ctx *fiber.Ctx) error {
-	cfg, _ := c.repo.GetReconConfig(ctx.Context())
-	end := time.Now()
-	start := end.AddDate(0, 0, -1)
-	switch cfg.Cadence {
-	case "weekly":
-		start = end.AddDate(0, 0, -7)
-	case "monthly":
-		start = end.AddDate(0, -1, 0)
+	cfg, err := c.repo.GetReconConfig(ctx.Context())
+	if err != nil {
+		return response.Error(ctx, fiber.StatusInternalServerError, "RECON_FAILED", "Could not read the reconciliation settings")
 	}
+	start, end := payments.ReconWindow(time.Now(), cfg.Cadence, payments.ReconLocation(cfg.Timezone))
 	run, err := c.repo.RunReconciliation(ctx.Context(), cfg.Cadence, start, end)
 	if err != nil {
 		return response.Error(ctx, fiber.StatusInternalServerError, "RECON_FAILED", err.Error())

@@ -1,6 +1,8 @@
 package controllers
 
 import (
+	"errors"
+
 	"dailzo/pkg/response"
 	"dailzo/repository"
 
@@ -109,6 +111,12 @@ func (c *DeliveryAnalyticsController) SetOnline(ctx *fiber.Ctx) error {
 		return response.Error(ctx, fiber.StatusBadRequest, "BAD_REQUEST", "invalid body")
 	}
 	if err := c.repo.SetOnline(ctx.Context(), c.partnerID(ctx), body.IsOnline); err != nil {
+		switch {
+		case errors.Is(err, repository.ErrFleetSuspended):
+			return response.Error(ctx, fiber.StatusForbidden, "FLEET_SUSPENDED", err.Error())
+		case errors.Is(err, repository.ErrRiderSuspended):
+			return response.Error(ctx, fiber.StatusForbidden, "RIDER_SUSPENDED", err.Error())
+		}
 		if body.IsOnline {
 			// SetOnline only returns an error going online — pending-approval
 			// is a caller-facing 403, not a server fault.

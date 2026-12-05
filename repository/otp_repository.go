@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"dailzo/models"
 	"errors"
 	"fmt"
@@ -109,37 +110,41 @@ func (r *OTPRepository) VerifyPasswordResetOTP(ctx context.Context, userID, otpC
 // verify implements VerifyOTP/VerifyPasswordResetOTP. typeFilter is a fixed
 // SQL predicate from those two callers, never user input.
 func (r *OTPRepository) verify(ctx context.Context, userID, otpCode, typeFilter string) (bool, error) {
-	var otp models.OTP
-	var attempts int
-	query := `SELECT id, user_id, otp_code, type, created_at, expires_at, used, attempts
-	          FROM otps WHERE user_id = $1 AND used = false AND expires_at > $2 AND ` + typeFilter + `
-	          ORDER BY created_at DESC LIMIT 1`
-
-	err := r.db.QueryRow(ctx, query, userID, time.Now()).Scan(
-		&otp.ID, &otp.UserID, &otp.OTPCode, &otp.Type, &otp.CreatedAt, &otp.ExpiresAt, &otp.Used, &attempts,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, errors.New("invalid or expired OTP")
+	// Take one attempt on the latest live code in the same statement that
+	// checks the budget, so parallel guesses can't all read "0 attempts"
+	// and each be checked (they used to).
+	var id, want string
+	err := r.db.QueryRow(ctx, `
+		UPDATE otps SET attempts = attempts + 1
+		WHERE id = (SELECT id FROM otps
+		            WHERE user_id = $1 AND used = false AND expires_at > $2 AND `+typeFilter+`
+		            ORDER BY created_at DESC LIMIT 1)
+		  AND attempts < $3
+		RETURNING id, otp_code`, userID, time.Now(), otpVerifyAttempt).Scan(&id, &want)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Either no live code, or its attempts are used up.
+		var live bool
+		if qerr := r.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM otps
+			WHERE user_id = $1 AND used = false AND expires_at > $2 AND `+typeFilter+`)`,
+			userID, time.Now()).Scan(&live); qerr != nil {
+			return false, qerr
 		}
+		if live {
+			return false, ErrOTPLocked
+		}
+		return false, errors.New("invalid or expired OTP")
+	}
+	if err != nil {
 		return false, err
 	}
-
-	if attempts >= otpVerifyAttempt {
-		return false, ErrOTPLocked
-	}
-
-	if _, err := r.db.Exec(ctx, `UPDATE otps SET attempts = attempts + 1 WHERE id = $1`, otp.ID); err != nil {
-		return false, err
-	}
-
-	if otp.OTPCode != otpCode {
+	if subtle.ConstantTimeCompare([]byte(want), []byte(otpCode)) != 1 {
 		return false, nil
 	}
-
-	if _, err := r.db.Exec(ctx, `UPDATE otps SET used = true WHERE id = $1`, otp.ID); err != nil {
+	// A code is used once: of two right guesses at the same moment, only the
+	// one that flips it to used gets in.
+	tag, err := r.db.Exec(ctx, `UPDATE otps SET used = true WHERE id = $1 AND used = false`, id)
+	if err != nil {
 		return false, err
 	}
-
-	return true, nil
+	return tag.RowsAffected() == 1, nil
 }

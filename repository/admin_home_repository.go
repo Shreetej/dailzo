@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"dailzo/models"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -58,19 +60,20 @@ func NewAdminHomeRepository(db *pgxpool.Pool) *AdminHomeRepository {
 	return &AdminHomeRepository{db: db}
 }
 
-// Today gathers admin's Home.
+// Today gathers admin's Home. Days are market days, the same as Reports.
 func (r *AdminHomeRepository) Today(ctx context.Context) (AdminToday, error) {
 	var t AdminToday
+	tz := models.MarketLocation().String()
 	err := r.db.QueryRow(ctx, `SELECT
   (SELECT count(*) FROM orders WHERE lower(status) IN `+liveStatuses+`)::int,
   (SELECT count(*) FROM delivery_profiles WHERE is_online AND is_active)::int,
   (SELECT count(*) FROM delivery_profiles)::int,
-  (SELECT coalesce(sum(total_amount),0)::float8 FROM orders WHERE created_on >= date_trunc('day', localtimestamp)
-     AND lower(status) NOT IN ('cancelled','rejected')),
+  (SELECT coalesce(sum(o.total_amount),0)::float8 FROM orders o
+     WHERE `+rpMarket+`::date = (now() AT TIME ZONE $1)::date AND lower(o.status) NOT IN ('cancelled','rejected')),
   (SELECT count(*) FROM orders WHERE lower(status) = 'pending' AND accepted_at IS NULL)::int,
   (SELECT min(created_on) FROM orders WHERE lower(status) = 'pending' AND accepted_at IS NULL),
   (SELECT count(DISTINCT restaurant_id) FROM orders WHERE lower(status) = 'pending' AND accepted_at IS NULL)::int,
-  (SELECT count(*) FROM approvals WHERE status = 'pending')::int,
+  (SELECT count(*) FROM approvals a WHERE a.status = 'pending' AND `+approvalLive+`)::int,
   (SELECT count(*) FROM support_conversations WHERE status = 'waiting_agent')::int,
   (SELECT count(*) FROM support_conversations WHERE status = 'bot')::int,
   (SELECT count(*) FROM support_conversations WHERE status = 'resolved')::int,
@@ -81,7 +84,7 @@ func (r *AdminHomeRepository) Today(ctx context.Context) (AdminToday, error) {
   (SELECT count(*) FROM restaurants)::int,
   (SELECT count(*) FROM grocery_profiles)::int,
   (SELECT count(*) FROM delivery_vendor_profiles)::int,
-  (SELECT count(*) FROM users WHERE user_type = 'customer')::int`).Scan(
+  (SELECT count(*) FROM users WHERE user_type = 'customer')::int`, tz).Scan(
 		&t.LiveOrders, &t.RidersOnline, &t.Riders, &t.SalesToday, &t.NeverAccepted, &t.NeverAcceptedOldest, &t.NeverAcceptedPartners,
 		&t.Applications, &t.ChatsWaiting, &t.ChatsWithBot, &t.ChatsResolved, &t.OpenComplaints, &t.SentToAdmin, &t.RefundsWeek,
 		&t.Restaurants, &t.Groceries, &t.Fleets, &t.Customers)
@@ -96,22 +99,22 @@ func (r *AdminHomeRepository) Today(ctx context.Context) (AdminToday, error) {
     (SELECT name FROM restaurants WHERE id = a.entity_id),
     (SELECT store_name FROM grocery_profiles WHERE id = a.entity_id),
     (SELECT name FROM delivery_profiles WHERE id = a.entity_id), ''), a.submitted_at
-  FROM approvals a WHERE a.status = 'pending' ORDER BY a.submitted_at LIMIT 1`).Scan(&t.ApplicationName, &submitted)
+  FROM approvals a WHERE a.status = 'pending' AND `+approvalLive+` ORDER BY a.submitted_at LIMIT 1`).Scan(&t.ApplicationName, &submitted)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return t, fmt.Errorf("admin today: %w", err)
 	}
 	if err == nil {
-		var days int
-		if err := r.db.QueryRow(ctx, `SELECT (current_date - $1::date)`, submitted).Scan(&days); err == nil {
-			t.ApplicationDays = days
+		if err := r.db.QueryRow(ctx, `SELECT (current_date - $1::date)`, submitted).Scan(&t.ApplicationDays); err != nil {
+			return t, fmt.Errorf("admin today: application days: %w", err)
 		}
 	}
 
 	rows, err := r.db.Query(ctx, `
-SELECT d::date::text, coalesce(sum(o.total_amount),0)::float8, count(o.id)::int
-FROM generate_series(current_date - 6, current_date, interval '1 day') d
-LEFT JOIN orders o ON o.created_on::date = d::date AND lower(o.status) NOT IN ('cancelled','rejected')
-GROUP BY d ORDER BY d`)
+WITH today AS (SELECT (now() AT TIME ZONE $1)::date AS t)
+SELECT g.d::date::text, coalesce(sum(o.total_amount),0)::float8, count(o.id)::int
+FROM today, generate_series(today.t - 6, today.t, interval '1 day') g(d)
+LEFT JOIN orders o ON `+rpMarket+`::date = g.d::date AND lower(o.status) NOT IN ('cancelled','rejected')
+GROUP BY g.d ORDER BY g.d`, tz)
 	if err != nil {
 		return t, fmt.Errorf("admin week: %w", err)
 	}

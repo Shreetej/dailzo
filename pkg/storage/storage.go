@@ -94,6 +94,18 @@ func (s *Store) Get(ctx context.Context, key string) (*Object, error) {
 	return &Object{Body: obj, Size: info.Size, ContentType: info.ContentType, ETag: info.ETag}, nil
 }
 
+// Stat reports an object's size and type without reading it, or ErrNotFound.
+func (s *Store) Stat(ctx context.Context, key string) (*Object, error) {
+	info, err := s.client.StatObject(ctx, s.bucket, key, minio.StatObjectOptions{})
+	if err != nil {
+		if minio.ToErrorResponse(err).Code == "NoSuchKey" {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("stat %s: %w", key, err)
+	}
+	return &Object{Size: info.Size, ContentType: info.ContentType, ETag: info.ETag}, nil
+}
+
 // Delete removes an object; deleting a missing key is not an error.
 func (s *Store) Delete(ctx context.Context, key string) error {
 	if err := s.client.RemoveObject(ctx, s.bucket, key, minio.RemoveObjectOptions{}); err != nil {

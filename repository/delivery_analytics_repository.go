@@ -343,19 +343,9 @@ func (r *DeliveryAnalyticsRepository) PayoutSummary(ctx context.Context, partner
 	}
 	amount := math.Round((tripsAmount+rewards)*100) / 100
 
-	var cadence string
-	var nextRun *time.Time
-	_ = r.db.QueryRow(ctx, `SELECT cadence, next_run_on FROM reconciliation_config LIMIT 1`).Scan(&cadence, &nextRun)
-	var date time.Time
-	switch {
-	case nextRun != nil:
-		date = *nextRun
-	case cadence == "weekly":
-		date = time.Now().AddDate(0, 0, 7)
-	case cadence == "monthly":
-		date = time.Now().AddDate(0, 1, 0)
-	default:
-		date = time.Now().AddDate(0, 0, 1)
+	date, err := nextPayoutDate(ctx, r.db)
+	if err != nil {
+		return TripsPayoutSummary{}, err
 	}
 	status := "pending"
 	if amount > 0 {
@@ -376,6 +366,22 @@ func (r *DeliveryAnalyticsRepository) PayoutSummary(ctx context.Context, partner
 // separate check, would only then discover they couldn't claim anything;
 // this makes going offline the only thing an unapproved rider can do here.
 func (r *DeliveryAnalyticsRepository) SetOnline(ctx context.Context, partnerID string, online bool) error {
+	if online {
+		if blocked, err := RiderFleetSuspended(ctx, r.db, partnerID); err != nil {
+			return err
+		} else if blocked {
+			return ErrFleetSuspended
+		}
+		var suspended bool
+		if err := r.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM delivery_profiles dp JOIN partner_actions a
+  ON a.partner_type = 'rider' AND a.partner_id = dp.id AND a.action = 'suspend' AND `+liveActionSQL+`
+WHERE dp.user_id = $1)`, partnerID).Scan(&suspended); err != nil {
+			return fmt.Errorf("check suspension: %w", err)
+		}
+		if suspended {
+			return ErrRiderSuspended
+		}
+	}
 	query := `UPDATE delivery_profiles SET is_online = $2, last_updated_on = CURRENT_TIMESTAMP WHERE user_id = $1`
 	if online {
 		query += ` AND is_active = true`

@@ -1,6 +1,8 @@
 package server
 
 import (
+	"errors"
+
 	"dailzo/internal/api"
 	"dailzo/models"
 	"dailzo/pkg/response"
@@ -9,8 +11,13 @@ import (
 	"github.com/gofiber/fiber/v2"
 )
 
-// GetOrders handles GET /orders
+// GetOrders handles GET /orders. It lists every order on the platform, so
+// it is admin only; customers, stores and riders have their own lists
+// (/my-orders, /vendor/orders, /delivery/...).
 func (s *Server) GetOrders(c *fiber.Ctx, params api.GetOrdersParams) error {
+	if userType, _ := c.Locals("user_type").(string); userType != "admin" {
+		return response.Forbidden(c, "Only Trdin admin can list all orders")
+	}
 	orders, err := s.orderRepo.GetOrdersWithFilters(c.Context(), params.Status, params.OutletId)
 	if err != nil {
 		return response.InternalError(c, "Failed to fetch orders")
@@ -39,8 +46,9 @@ func (s *Server) PatchOrdersOrderIdStatus(c *fiber.Ctx, orderId string) error {
 		return response.BadRequest(c, "Invalid status value")
 	}
 
-	// Same rule as PATCH /vendor/orders/:id/status: the seller, its rider for
-	// delivery steps, or an admin. This used to accept any signed-in account.
+	// Same rules as PATCH /vendor/orders/:id/status (repository.
+	// CheckStatusChange). Picking up and delivering need the pickup and
+	// delivery codes, which only that route checks, so riders use it.
 	userType, _ := c.Locals("user_type").(string)
 	found, seller, rider, err := s.orderRepo.OrderActor(c.Context(), orderId, getUserIDFromContext(c))
 	if err != nil {
@@ -49,11 +57,24 @@ func (s *Server) PatchOrdersOrderIdStatus(c *fiber.Ctx, orderId string) error {
 	if !found {
 		return response.NotFound(c, "Order not found")
 	}
-	if !repository.OrderStatusAllowed(seller, rider, userType, status) {
-		return response.Forbidden(c, "You can't change this order's status")
+	steps, err := s.orderRepo.OrderSteps(c.Context(), orderId)
+	if err != nil {
+		return response.InternalError(c, "Failed to update order status")
+	}
+	if rider && !seller && userType != "admin" {
+		return response.Forbidden(c, "Riders update orders from the rider app")
+	}
+	switch err := repository.CheckStatusChange(steps.Status, status, seller, rider, userType); {
+	case errors.Is(err, repository.ErrStatusNotYours):
+		return response.Forbidden(c, err.Error())
+	case err != nil:
+		return response.Error(c, fiber.StatusConflict, "STATUS_OUT_OF_ORDER", err.Error())
 	}
 
-	err = s.orderRepo.UpdateOrderStatus(c.Context(), orderId, status)
+	err = s.orderRepo.UpdateOrderStatus(c.Context(), orderId, steps.Status, status)
+	if errors.Is(err, repository.ErrStatusChanged) {
+		return response.Error(c, fiber.StatusConflict, "STATUS_CHANGED", err.Error())
+	}
 	if err != nil {
 		if err.Error() == "order not found" {
 			return response.NotFound(c, "Order not found")
@@ -78,20 +99,11 @@ func (s *Server) PostOrdersOrderIdAssignDelivery(c *fiber.Ctx, orderId string) e
 		return response.BadRequest(c, "Delivery person ID is required")
 	}
 
-	// Only the seller, a delivery fleet or an admin assigns a rider; this used
-	// to accept any signed-in account.
-	userType, _ := c.Locals("user_type").(string)
-	if userType != "admin" && userType != "delivery_vendor" {
-		found, seller, _, err := s.orderRepo.OrderActor(c.Context(), orderId, getUserIDFromContext(c))
-		if err != nil {
-			return response.InternalError(c, "Failed to assign delivery person")
-		}
-		if !found {
-			return response.NotFound(c, "Order not found")
-		}
-		if !seller {
-			return response.Forbidden(c, "You can't assign a rider to this order")
-		}
+	// Only Trdin admin assigns a rider here. Riders take orders themselves,
+	// stores ask Trdin for a rider and Trdin reassigns from live orders; this
+	// route let any fleet put any rider on any order, even one in progress.
+	if userType, _ := c.Locals("user_type").(string); userType != "admin" {
+		return response.Forbidden(c, "Only Trdin admin can assign a rider here")
 	}
 
 	// Verify delivery person exists

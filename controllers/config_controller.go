@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"crypto/md5"
+	"dailzo/pkg/market"
 	"encoding/hex"
 	"strings"
 
@@ -60,7 +61,7 @@ func (c *ConfigController) UpsertOption(ctx *fiber.Ctx) error {
 		return response.BadRequest(ctx, "set_kind, code and label are required")
 	}
 	if in.ID == "" {
-		in.ID = slugID("opt", in.SetKind, in.Code)
+		in.ID = slugID("opt", in.SetKind, in.Code, market.Live().Code)
 	}
 	if err := c.repo.UpsertOption(ctx.Context(), in); err != nil {
 		return response.InternalError(ctx, "could not save option")

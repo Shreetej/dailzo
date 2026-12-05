@@ -5,6 +5,7 @@ import (
 	"dailzo/models"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -272,13 +273,15 @@ func (r *OrderRepository) GetOrdersWithFilters(ctx context.Context, status *stri
 }
 
 // UpdateOrderStatus updates only the status of an order
-func (r *OrderRepository) UpdateOrderStatus(ctx context.Context, orderID string, status string) error {
+// UpdateOrderStatus moves an order to status, only if it is still at from
+// when from is set (ErrStatusChanged otherwise).
+func (r *OrderRepository) UpdateOrderStatus(ctx context.Context, orderID, from, status string) error {
 	// Also move what the customer sees (delivery_status), as the vendor route
 	// does; this route used to leave it unchanged.
 	query := `UPDATE orders
 		SET status = $1, last_updated_on = $2, last_modified_by = $3,
 		    delivery_status = COALESCE(NULLIF($5, ''), delivery_status)
-		WHERE id = $4`
+		WHERE id = $4 AND ($6 = '' OR lower(coalesce(status, '')) = $6)`
 
 	result, err := r.db.Exec(ctx, query,
 		status,
@@ -286,6 +289,7 @@ func (r *OrderRepository) UpdateOrderStatus(ctx context.Context, orderID string,
 		LoggedInUserID(ctx),
 		orderID,
 		deliveryStatusFor(status),
+		strings.ToLower(from),
 	)
 
 	if err != nil {
@@ -293,6 +297,9 @@ func (r *OrderRepository) UpdateOrderStatus(ctx context.Context, orderID string,
 	}
 
 	if result.RowsAffected() == 0 {
+		if from != "" {
+			return ErrStatusChanged
+		}
 		return errors.New("order not found")
 	}
 

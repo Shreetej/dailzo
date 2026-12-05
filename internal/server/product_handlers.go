@@ -48,54 +48,32 @@ func (s *Server) GetProducts(c *fiber.Ctx, params api.GetProductsParams) error {
 	return response.Success(c, products)
 }
 
-// GetProductsExpiryAlerts handles GET /products/expiry-alerts
+// GetProductsExpiryAlerts handles GET /products/expiry-alerts: the signed-in
+// seller's products expiring within 7 days, as {data: [...]}.
 func (s *Server) GetProductsExpiryAlerts(c *fiber.Ctx) error {
 	userID := getUserIDFromContext(c)
-
-	// Get outlet ID if user has a grocery profile
-	outletID := ""
-	if userID != "" {
-		profile, err := s.groceryRepo.GetProfileByUserID(c.Context(), userID)
-		if err == nil && profile != nil {
-			outletID = profile.ID
-		}
+	if userID == "" {
+		return response.Unauthorized(c, "")
 	}
-
-	products, err := s.productRepo.GetExpiryAlerts(c.Context(), outletID)
+	alerts, err := s.productRepo.GetExpiryAlerts(c.Context(), userID)
 	if err != nil {
 		return response.InternalError(c, "Failed to fetch expiry alerts")
 	}
-
-	if products == nil {
-		products = []models.FoodProduct{}
-	}
-
-	return response.Success(c, products)
+	return response.Success(c, alerts)
 }
 
-// GetProductsAutoDiscounts handles GET /products/auto-discounts
+// GetProductsAutoDiscounts handles GET /products/auto-discounts: the signed-in
+// seller's auto-discount products expiring within 3 days, as {data: [...]}.
 func (s *Server) GetProductsAutoDiscounts(c *fiber.Ctx) error {
 	userID := getUserIDFromContext(c)
-
-	// Get outlet ID if user has a grocery profile
-	outletID := ""
-	if userID != "" {
-		profile, err := s.groceryRepo.GetProfileByUserID(c.Context(), userID)
-		if err == nil && profile != nil {
-			outletID = profile.ID
-		}
+	if userID == "" {
+		return response.Unauthorized(c, "")
 	}
-
-	products, err := s.productRepo.GetAutoDiscounts(c.Context(), outletID)
+	items, err := s.productRepo.GetAutoDiscounts(c.Context(), userID)
 	if err != nil {
 		return response.InternalError(c, "Failed to fetch auto discounts")
 	}
-
-	if products == nil {
-		products = []models.FoodProduct{}
-	}
-
-	return response.Success(c, products)
+	return response.Success(c, items)
 }
 
 // PatchProductsId handles PATCH /products/{id}
@@ -160,6 +138,18 @@ func (s *Server) PatchProductsId(c *fiber.Ctx, id string) error {
 	}
 	if t, ok := sanitizedUpdates["type"]; ok && t != "veg" && t != "non_veg" {
 		return response.BadRequest(c, "type must be veg or non_veg")
+	}
+	// Money and counts can't go below zero (a negative price lowered order
+	// totals); a discount is a percentage.
+	for _, key := range []string{"price", "promo_price", "stock_quantity", "low_stock_threshold", "auto_discount_pct"} {
+		v, ok := sanitizedUpdates[key]
+		if !ok || v == nil {
+			continue
+		}
+		n, isNum := v.(float64)
+		if !isNum || n < 0 || (key == "auto_discount_pct" && n > 100) {
+			return response.BadRequest(c, key+" must be a number of 0 or more")
+		}
 	}
 
 	err := s.productRepo.PatchProduct(c.Context(), id, sanitizedUpdates)

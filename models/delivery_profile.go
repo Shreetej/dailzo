@@ -83,6 +83,7 @@ type DeliveryTask struct {
 	DropPoint        string     `json:"drop_point"`
 	DistanceKm       float64    `json:"distance_km,omitempty"` // pickup to drop, straight line
 	Pay              float64    `json:"pay,omitempty"`         // what the rider earns for the trip
+	CashDue          float64    `json:"cash_due,omitempty"`    // cash to take from the customer on a cash order
 	AssignedAt       time.Time  `json:"assigned_at"`
 	AcceptedAt       *time.Time `json:"accepted_at,omitempty"`
 	PickedUpAt       *time.Time `json:"picked_up_at,omitempty"`

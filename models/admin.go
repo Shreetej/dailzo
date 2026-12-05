@@ -103,32 +103,6 @@ type PartnerSuspension struct {
 	IsPermanent     bool       `json:"is_permanent"`
 }
 
-// OnboardingLead represents an incomplete registration
-type OnboardingLead struct {
-	ID               string    `json:"id"`
-	EntityType       string    `json:"type"` // delivery, grocery, restaurant (named "type" for API response)
-	Name             string    `json:"name"`
-	Email            string    `json:"email,omitempty"`
-	Phone            string    `json:"phone"`
-	City             string    `json:"city"`
-	LastStep         string    `json:"last_step"`
-	TotalSteps       int       `json:"total_steps,omitempty"`
-	StepCompleted    int       `json:"step_completed,omitempty"`
-	LastActiveAt     time.Time `json:"last_active_at"`
-	DaysSinceStart   int       `json:"days_since_start"`
-	PotentialLoss    float64   `json:"potential_loss"`
-	NotificationsSent int      `json:"notifications_sent,omitempty"`
-	LastNotificationAt *time.Time `json:"last_notification_at,omitempty"`
-	Source           string    `json:"source,omitempty"`
-	CreatedAt        time.Time `json:"created_at,omitempty"`
-}
-
-// OnboardingLeadNotify represents notification action
-type OnboardingLeadNotify struct {
-	Channel string `json:"channel,omitempty"` // sms, email, push
-	Message string `json:"message,omitempty"`
-}
-
 // AdminKpis represents platform-wide KPIs for admin dashboard
 type AdminKpis struct {
 	// Orders

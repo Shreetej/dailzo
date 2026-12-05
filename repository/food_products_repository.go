@@ -45,7 +45,11 @@ func (r *FoodProductRepository) VerifyVendorActive(ctx context.Context, userID s
 		if !isActive {
 			return false, "your grocery registration is still pending admin approval", nil
 		}
-		return true, "", nil
+		// A restaurant named alongside is checked too: it used to be
+		// skipped, so a store could put products on another's menu.
+		if restaurantID == "" {
+			return true, "", nil
+		}
 	}
 
 	if restaurantID != "" {
@@ -529,83 +533,77 @@ func (r *FoodProductRepository) GetProductsWithFilters(ctx context.Context, cate
 	return products, nil
 }
 
-// GetExpiryAlerts gets products expiring soon
-func (r *FoodProductRepository) GetExpiryAlerts(ctx context.Context, outletID string) ([]models.FoodProduct, error) {
-	query := `SELECT id, name, description, price, category, stock_quantity, expiry_date, outlet_id
-		FROM food_products
-		WHERE is_active = true
-			AND expiry_date IS NOT NULL
-			AND expiry_date <= CURRENT_DATE + INTERVAL '7 days'
-			AND expiry_date >= CURRENT_DATE`
+// ExpiryAlert is one of the seller's products that expires within 7 days.
+type ExpiryAlert struct {
+	ProductID  string `json:"product_id"`
+	Name       string `json:"name"`
+	ExpiryDate string `json:"expiry_date"`
+	DaysLeft   int    `json:"days_left"`
+}
 
-	args := []interface{}{}
-	if outletID != "" {
-		query += " AND outlet_id = $1"
-		args = append(args, outletID)
-	}
+// AutoDiscount is one of the seller's products with auto-discount on that
+// expires within 3 days, with the discount the seller set for it.
+type AutoDiscount struct {
+	ProductID         string `json:"product_id"`
+	Name              string `json:"name"`
+	SuggestedDiscount int    `json:"suggested_discount"`
+	ExpiryDate        string `json:"expiry_date"`
+	DaysLeft          int    `json:"days_left"`
+}
 
-	query += " ORDER BY expiry_date ASC"
+// sellerProduct limits fp to the products of the seller signed in as $1: its
+// restaurants' dishes or its grocery store's items. Anyone else has none.
+const sellerProduct = `(EXISTS (SELECT 1 FROM restaurants rs WHERE rs.id = fp.restaurant_id AND trim(rs.created_by) = trim($1))
+  OR EXISTS (SELECT 1 FROM grocery_profiles gp WHERE gp.id = fp.outlet_id AND trim(gp.user_id) = trim($1)))`
 
-	rows, err := r.db.Query(ctx, query, args...)
+// GetExpiryAlerts lists the seller's active products expiring in the next 7
+// days (today included), soonest first. It used to answer with every
+// seller's products when the caller had no grocery store, and in a shape the
+// app couldn't read.
+func (r *FoodProductRepository) GetExpiryAlerts(ctx context.Context, sellerUserID string) ([]ExpiryAlert, error) {
+	rows, err := r.db.Query(ctx, `SELECT trim(fp.id), fp.name, to_char(fp.expiry_date, 'YYYY-MM-DD'), (fp.expiry_date::date - CURRENT_DATE)
+FROM food_products fp
+WHERE fp.is_active AND fp.expiry_date IS NOT NULL
+  AND fp.expiry_date::date BETWEEN CURRENT_DATE AND CURRENT_DATE + 7 AND `+sellerProduct+`
+ORDER BY fp.expiry_date, fp.name`, sellerUserID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query expiry alerts: %w", err)
 	}
 	defer rows.Close()
-
-	var products []models.FoodProduct
+	out := []ExpiryAlert{}
 	for rows.Next() {
-		var p models.FoodProduct
-		err := rows.Scan(
-			&p.ID, &p.Name, &p.Description, &p.Price, &p.Category,
-			&p.StockQuantity, &p.ExpiryDate, &p.OutletID,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan product: %w", err)
+		var a ExpiryAlert
+		if err := rows.Scan(&a.ProductID, &a.Name, &a.ExpiryDate, &a.DaysLeft); err != nil {
+			return nil, fmt.Errorf("failed to scan expiry alert: %w", err)
 		}
-		products = append(products, p)
+		out = append(out, a)
 	}
-
-	return products, nil
+	return out, rows.Err()
 }
 
-// GetAutoDiscounts gets products with auto-discount enabled
-func (r *FoodProductRepository) GetAutoDiscounts(ctx context.Context, outletID string) ([]models.FoodProduct, error) {
-	query := `SELECT id, name, description, price, category, stock_quantity,
-		expiry_date, auto_discount_pct, outlet_id
-		FROM food_products
-		WHERE is_active = true
-			AND auto_discount_enabled = true
-			AND expiry_date IS NOT NULL
-			AND expiry_date <= CURRENT_DATE + INTERVAL '3 days'`
-
-	args := []interface{}{}
-	if outletID != "" {
-		query += " AND outlet_id = $1"
-		args = append(args, outletID)
-	}
-
-	query += " ORDER BY expiry_date ASC"
-
-	rows, err := r.db.Query(ctx, query, args...)
+// GetAutoDiscounts lists the seller's products with auto-discount switched
+// on that expire within 3 days, with the discount they set.
+func (r *FoodProductRepository) GetAutoDiscounts(ctx context.Context, sellerUserID string) ([]AutoDiscount, error) {
+	rows, err := r.db.Query(ctx, `SELECT trim(fp.id), fp.name, round(coalesce(fp.auto_discount_pct, 0))::int,
+  to_char(fp.expiry_date, 'YYYY-MM-DD'), (fp.expiry_date::date - CURRENT_DATE)
+FROM food_products fp
+WHERE fp.is_active AND fp.auto_discount_enabled AND coalesce(fp.auto_discount_pct, 0) > 0
+  AND fp.expiry_date IS NOT NULL AND fp.expiry_date::date BETWEEN CURRENT_DATE AND CURRENT_DATE + 3
+  AND `+sellerProduct+`
+ORDER BY fp.expiry_date, fp.name`, sellerUserID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query auto discounts: %w", err)
 	}
 	defer rows.Close()
-
-	var products []models.FoodProduct
+	out := []AutoDiscount{}
 	for rows.Next() {
-		var p models.FoodProduct
-		err := rows.Scan(
-			&p.ID, &p.Name, &p.Description, &p.Price, &p.Category,
-			&p.StockQuantity, &p.ExpiryDate, &p.AutoDiscountPct, &p.OutletID,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan product: %w", err)
+		var a AutoDiscount
+		if err := rows.Scan(&a.ProductID, &a.Name, &a.SuggestedDiscount, &a.ExpiryDate, &a.DaysLeft); err != nil {
+			return nil, fmt.Errorf("failed to scan auto discount: %w", err)
 		}
-		products = append(products, p)
+		out = append(out, a)
 	}
-
-	return products, nil
+	return out, rows.Err()
 }
 
 // PatchProduct updates specific fields of a product

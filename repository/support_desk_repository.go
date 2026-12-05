@@ -503,8 +503,13 @@ type Decision struct {
 func payerFor(ctx context.Context, tx pgx.Tx, orderID, culprit string) (kind, payer string, err error) {
 	switch culprit {
 	case "restaurant", "grocery":
-		err = tx.QueryRow(ctx, `SELECT CASE WHEN EXISTS (SELECT 1 FROM restaurants WHERE id = o.restaurant_id) THEN 'restaurant' ELSE 'grocery' END,
-  coalesce(o.restaurant_id,'') FROM orders o WHERE o.id = $1`, orderID).Scan(&kind, &payer)
+		// A restaurant order names its restaurant in restaurant_id; a grocery
+		// order leaves that empty and names the store in outlet_id.
+		err = tx.QueryRow(ctx, `SELECT CASE WHEN EXISTS (SELECT 1 FROM restaurants WHERE id = o.restaurant_id) THEN 'restaurant'
+    WHEN EXISTS (SELECT 1 FROM grocery_profiles WHERE id = o.outlet_id) THEN 'grocery' ELSE 'trdin' END,
+  CASE WHEN EXISTS (SELECT 1 FROM restaurants WHERE id = o.restaurant_id) THEN o.restaurant_id
+    WHEN EXISTS (SELECT 1 FROM grocery_profiles WHERE id = o.outlet_id) THEN o.outlet_id ELSE '' END
+FROM orders o WHERE o.id = $1`, orderID).Scan(&kind, &payer)
 		if errors.Is(err, pgx.ErrNoRows) || payer == "" {
 			return "trdin", "", nil
 		}

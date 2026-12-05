@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -195,6 +196,14 @@ func (r *BillingRepository) QuoteCart(
 	subtotal, mrpTotal, discount, tip float64,
 	itemCount int,
 ) CartQuote {
+	// A quote never prices a tip checkout would refuse (Checkout rejects
+	// these outright).
+	if tip < 0 || math.IsNaN(tip) {
+		tip = 0
+	}
+	if tip > MaxTip {
+		tip = MaxTip
+	}
 	q := CartQuote{
 		CurrencyCode:   cfg.CurrencyCode,
 		Subtotal:       round2(subtotal),

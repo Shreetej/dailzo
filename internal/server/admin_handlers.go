@@ -198,44 +198,19 @@ func (s *Server) GetAdminReportsKpis(c *fiber.Ctx) error {
 	return response.Success(c, kpis)
 }
 
-// GetAdminOnboardingLeads handles GET /admin/onboarding-leads
-func (s *Server) GetAdminOnboardingLeads(c *fiber.Ctx) error {
-	leads, err := s.adminRepo.GetOnboardingLeads(c.Context())
-	if err != nil {
-		return response.InternalError(c, "Failed to fetch onboarding leads")
-	}
-
-	if leads == nil {
-		leads = []models.OnboardingLead{}
-	}
-
-	return response.Success(c, leads)
+// onboardingMoved answers the old onboarding-leads routes: they read a
+// table nothing filled and "sent" notifications without sending anything.
+// Onboarding is now GET /admin/onboarding.
+func onboardingMoved(c *fiber.Ctx) error {
+	return response.Error(c, fiber.StatusGone, "MOVED", "Onboarding moved to /admin/onboarding")
 }
 
-// PostAdminOnboardingLeadsIdNotify handles POST /admin/onboarding-leads/{id}/notify
+// GetAdminOnboardingLeads handles GET /admin/onboarding-leads (retired).
+func (s *Server) GetAdminOnboardingLeads(c *fiber.Ctx) error {
+	return onboardingMoved(c)
+}
+
+// PostAdminOnboardingLeadsIdNotify handles POST /admin/onboarding-leads/{id}/notify (retired).
 func (s *Server) PostAdminOnboardingLeadsIdNotify(c *fiber.Ctx, id string) error {
-	var req api.PostAdminOnboardingLeadsIdNotifyJSONRequestBody
-	if err := c.BodyParser(&req); err != nil {
-		return response.BadRequest(c, "Invalid request body")
-	}
-
-	channel := "email"
-	if req.Channel != nil {
-		channel = *req.Channel
-	}
-
-	message := ""
-	if req.Message != nil {
-		message = *req.Message
-	}
-
-	err := s.adminRepo.NotifyLead(c.Context(), id, channel, message)
-	if err != nil {
-		return response.InternalError(c, "Failed to send notification")
-	}
-
-	return response.Success(c, fiber.Map{
-		"message": "Notification sent successfully",
-		"channel": channel,
-	})
+	return onboardingMoved(c)
 }

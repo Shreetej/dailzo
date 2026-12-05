@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"log"
 	"time"
 
 	"dailzo/internal/api"
@@ -135,6 +136,38 @@ func (s *Server) PostDeliveryAvailableSkip(c *fiber.Ctx) error {
 	return response.Success(c, fiber.Map{"message": "Skipped"})
 }
 
+// PostDeliveryArrivedStore handles POST /delivery/orders/:orderId/arrived:
+// the order's rider says they have reached the store. It goes on the order's
+// trail, so the store, the customer and Trdin can see how long the rider
+// waited for the order.
+func (s *Server) PostDeliveryArrivedStore(c *fiber.Ctx) error {
+	userID := getUserIDFromContext(c)
+	if userID == "" {
+		return response.Unauthorized(c, "")
+	}
+	var req struct {
+		Lat *float64 `json:"lat"`
+		Lng *float64 `json:"lng"`
+	}
+	if len(c.Body()) > 0 {
+		if err := c.BodyParser(&req); err != nil {
+			return response.BadRequest(c, "Invalid request body")
+		}
+	}
+	orderID := c.Params("orderId")
+	at, err := s.deliveryRepo.RecordStoreArrival(c.Context(), userID, orderID, req.Lat, req.Lng)
+	switch {
+	case errors.Is(err, repository.ErrArrivalNotYours):
+		return response.Forbidden(c, err.Error())
+	case errors.Is(err, repository.ErrArrivalTooLate):
+		return response.Error(c, fiber.StatusConflict, "ALREADY_PICKED_UP", err.Error())
+	case err != nil:
+		log.Printf("store arrival %s: %v", orderID, err)
+		return response.InternalError(c, "Could not record that you reached the store")
+	}
+	return response.Success(c, fiber.Map{"arrived_at": at})
+}
+
 // GetDeliveryTrips handles GET /delivery/trips — the rider's own finished
 // trips, newest first.
 func (s *Server) GetDeliveryTrips(c *fiber.Ctx) error {
@@ -168,6 +201,11 @@ func (s *Server) PostDeliveryAvailableClaim(c *fiber.Ctx) error {
 	// is_online, which only means "currently on shift".
 	if !profile.IsActive {
 		return response.Forbidden(c, "Your delivery registration is still pending approval")
+	}
+	if blocked, err := repository.RiderFleetSuspended(c.Context(), s.deliveryRepo.DB(), userID); err != nil {
+		return response.InternalError(c, "Failed to claim order")
+	} else if blocked {
+		return response.Error(c, fiber.StatusForbidden, "FLEET_SUSPENDED", "Your fleet is suspended by Trdin")
 	}
 
 	claimed, err := s.deliveryRepo.ClaimOrder(c.Context(), orderId, userID)
@@ -209,6 +247,15 @@ func (s *Server) PostDeliveryLocation(c *fiber.Ctx) error {
 	}
 	if req.OrderID == "" {
 		return response.BadRequest(c, "order_id is required")
+	}
+	// Only the order's own rider sends where it is; anyone else could show
+	// a customer a fake position.
+	if found, _, _, rider, err := s.orderRepo.OrderParts(c.Context(), req.OrderID, userID); err != nil {
+		return response.InternalError(c, "Failed to update location")
+	} else if !found {
+		return response.NotFound(c, "Order not found")
+	} else if !rider {
+		return response.Forbidden(c, "This isn't your delivery")
 	}
 
 	if err := s.deliveryRepo.UpdateLocation(c.Context(), userID, req.Lat, req.Lng); err != nil {
@@ -256,8 +303,21 @@ func (s *Server) GetDeliveryActiveTask(c *fiber.Ctx) error {
 
 // GetDeliveryTraceOrderId handles GET /delivery/trace/{orderId}
 func (s *Server) GetDeliveryTraceOrderId(c *fiber.Ctx, orderId string) error {
+	// The trace has the rider's positions: the order's customer, store,
+	// rider and admin only.
+	if userType, _ := c.Locals("user_type").(string); userType != "admin" {
+		found, customer, seller, rider, err := s.orderRepo.OrderParts(c.Context(), orderId, getUserIDFromContext(c))
+		if err != nil {
+			log.Printf("trace %s: order access: %v", orderId, err)
+			return response.InternalError(c, "Failed to fetch trace events")
+		}
+		if !found || !(customer || seller || rider) {
+			return response.NotFound(c, "Order not found")
+		}
+	}
 	events, err := s.deliveryRepo.GetTraceEvents(c.Context(), orderId)
 	if err != nil {
+		log.Printf("trace %s: %v", orderId, err)
 		return response.InternalError(c, "Failed to fetch trace events")
 	}
 
@@ -324,7 +384,7 @@ func (s *Server) PostDeliveryRecommendationsAck(c *fiber.Ctx) error {
 		return response.BadRequest(c, "Recommendation ID is required")
 	}
 
-	err := s.deliveryRepo.AckRecommendation(c.Context(), *req.Id)
+	err := s.deliveryRepo.AckRecommendation(c.Context(), getUserIDFromContext(c), *req.Id)
 	if err != nil {
 		return response.InternalError(c, "Failed to acknowledge recommendation")
 	}

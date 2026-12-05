@@ -8,6 +8,9 @@ import (
 	fcm "github.com/appleboy/go-fcm"
 )
 
+// FCMCredentialsFile is the Firebase service account key (not in git).
+const FCMCredentialsFile = "utils/dailzo-firebase-adminsdk-fbsvc-75618272e7.json"
+
 // SendNotification pushes an FCM message to one device token. Returns an
 // error instead of calling log.Fatal(f) on failure — this used to crash the
 // entire backend process (taking down every request in flight, not just this
@@ -20,7 +23,7 @@ import (
 // PatchAuthFCMToken in internal/server/auth_handlers.go.
 func SendNotification(token string, title string, body string) error {
 	ctx := context.Background()
-	client, err := fcm.NewClient(ctx, fcm.WithCredentialsFile("utils/dailzo-firebase-adminsdk-fbsvc-75618272e7.json"))
+	client, err := fcm.NewClient(ctx, fcm.WithCredentialsFile(FCMCredentialsFile))
 	if err != nil {
 		return fmt.Errorf("create FCM client: %w", err)
 	}

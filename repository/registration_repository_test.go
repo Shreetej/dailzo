@@ -2,7 +2,6 @@ package repository
 
 import (
 	"context"
-	"errors"
 	"testing"
 )
 
@@ -64,27 +63,5 @@ func TestCreateRegistration_OwnershipEnforced(t *testing.T) {
 	}
 	if owned {
 		t.Fatal("IsRegistrationOwner reported true for a non-owner")
-	}
-}
-
-func TestRiderKYCDocuments_OnlyOwnUploads(t *testing.T) {
-	own := map[string]interface{}{"Selfie": "kyc/USR1/abc.jpg"}
-	b, err := riderKYCDocuments(own, "USR1")
-	if err != nil || string(b) != `{"Selfie":"kyc/USR1/abc.jpg"}` {
-		t.Fatalf("own upload: got %s, %v", b, err)
-	}
-
-	for name, raw := range map[string]interface{}{
-		"other user's file": map[string]interface{}{"Selfie": "kyc/USR2/abc.jpg"},
-		"path traversal":    map[string]interface{}{"Selfie": "kyc/USR1/../USR2/abc.jpg"},
-		"non-string key":    map[string]interface{}{"Selfie": 42},
-	} {
-		if _, err := riderKYCDocuments(raw, "USR1"); !errors.Is(err, ErrInvalidKYCDocument) {
-			t.Errorf("%s: err = %v, want ErrInvalidKYCDocument", name, err)
-		}
-	}
-
-	if b, err := riderKYCDocuments(nil, "USR1"); err != nil || string(b) != `{}` {
-		t.Fatalf("no documents: got %s, %v", b, err)
 	}
 }

@@ -48,7 +48,12 @@ func (r *UserRepository) CreateUser(ctx context.Context, user models.User) (stri
 	if err != nil {
 		return " ", err
 	}
+	return r.CreateUserHashed(ctx, user, string(hashedPassword))
+}
 
+// CreateUserHashed makes an account whose password was already hashed with
+// bcrypt, e.g. a sign-up confirmed by its emailed code.
+func (r *UserRepository) CreateUserHashed(ctx context.Context, user models.User, hashedPassword string) (string, error) {
 	//get users id
 	id := GetIdToRecord("USR")
 	// username has a UNIQUE constraint. Derive a human-ish base from the name
@@ -78,6 +83,7 @@ func (r *UserRepository) CreateUser(ctx context.Context, user models.User) (stri
 		emailParam = user.Email
 	}
 
+	var err error
 	query := `INSERT INTO users (id, username, first_name, middle_name, last_name, email, mobileno, password, user_type, address_id, profile_image_url, bio, date_of_birth, gender, created_on, last_updated_on, created_by, last_modified_by, favourite_restaurants, favourite_foods) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) RETURNING id`
 	err = r.db.QueryRow(ctx, query,
 		id,
@@ -87,7 +93,7 @@ func (r *UserRepository) CreateUser(ctx context.Context, user models.User) (stri
 		user.LastName,
 		emailParam,
 		user.MobileNo,
-		string(hashedPassword),
+		hashedPassword,
 		user.UserType,
 		user.AddressID,
 		user.ProfileImageURL,
@@ -266,7 +272,7 @@ func (r *UserRepository) UpdateUser(ctx context.Context, user models.User) error
 		user.LastName,
 		user.Email,
 		user.MobileNo,
-		string(hashedPassword),
+		hashedPassword,
 		user.UserType,
 		user.AddressID,
 		user.ProfileImageURL,

@@ -277,3 +277,9 @@ func (r *MarketingRepository) AdCampaignOwnedBy(ctx context.Context, id, userID 
 	}
 	return found, owned, nil
 }
+
+// OrderParts reports whether the order exists and whether userID is its
+// customer, the store that sells it, or its rider.
+func (r *MarketingRepository) OrderParts(ctx context.Context, orderID, userID string) (found, customer, seller, rider bool, err error) {
+	return orderParts(ctx, r.db, orderID, userID)
+}

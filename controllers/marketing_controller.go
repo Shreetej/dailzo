@@ -1,6 +1,8 @@
 package controllers
 
 import (
+	"log"
+
 	"dailzo/models"
 	"dailzo/pkg/response"
 	"dailzo/repository"
@@ -23,7 +25,18 @@ func (c *MarketingController) GetDiscounts(ctx *fiber.Ctx) error {
 	if err != nil {
 		return response.InternalError(ctx, "could not fetch discounts")
 	}
-	return response.Success(ctx, discounts)
+	// The public list is what customers may use: live codes only, without
+	// how often each was used or how much it gave away (a store's business,
+	// shown only to it under /vendor/marketing).
+	out := discounts[:0]
+	for _, d := range discounts {
+		if d.Status != "active" {
+			continue
+		}
+		d.Uses, d.Given = 0, 0
+		out = append(out, d)
+	}
+	return response.Success(ctx, out)
 }
 
 // GET /vendor/marketing/discounts — the partner's own campaigns. The Partner
@@ -95,6 +108,11 @@ func (c *MarketingController) CreateDiscount(ctx *fiber.Ctx) error {
 		return response.BadRequest(ctx, "code and type are required")
 	}
 
+	// The server names the code's record and counts its uses.
+	discount.ID, discount.Uses, discount.Given = "", 0, 0
+	if discount.Status != "active" && discount.Status != "inactive" {
+		discount.Status = ""
+	}
 	var rid string
 	if discount.RestaurantID != nil {
 		rid = *discount.RestaurantID
@@ -119,7 +137,17 @@ func (c *MarketingController) GetAdCampaigns(ctx *fiber.Ctx) error {
 	if err != nil {
 		return response.InternalError(ctx, "could not fetch ad campaigns")
 	}
-	return response.Success(ctx, ads)
+	// Public: running campaigns without their cost, spend or clicks, which
+	// are the store's own business (see /vendor/marketing/ads).
+	out := ads[:0]
+	for _, a := range ads {
+		if a.Status != "active" {
+			continue
+		}
+		a.Cpc, a.BudgetLine, a.Clicks, a.Spend = 0, "", 0, 0
+		out = append(out, a)
+	}
+	return response.Success(ctx, out)
 }
 
 // POST /marketing/ads
@@ -130,6 +158,11 @@ func (c *MarketingController) CreateAdCampaign(ctx *fiber.Ctx) error {
 	}
 	if campaign.Name == "" || campaign.Kind == "" {
 		return response.BadRequest(ctx, "name and kind are required")
+	}
+	// The server names the campaign and counts its clicks and spend.
+	campaign.ID, campaign.Clicks, campaign.Spend = "", 0, 0
+	if campaign.Status != "active" {
+		campaign.Status = ""
 	}
 
 	var rid string
@@ -196,6 +229,10 @@ func (c *MarketingController) MarkOrderItemsOutOfStock(ctx *fiber.Ctx) error {
 	if err := ctx.BodyParser(&body); err != nil || len(body.ProductIDs) == 0 {
 		return response.BadRequest(ctx, "product_ids is required")
 	}
+	// Only the store that sells the order (or admin) says what it is out of.
+	if ok, err := c.orderAccess(ctx, orderID, true); !ok {
+		return err
+	}
 
 	if err := c.repo.MarkOrderItemsOutOfStock(ctx.Context(), orderID, body.ProductIDs); err != nil {
 		return response.InternalError(ctx, "could not mark items out of stock")
@@ -206,11 +243,37 @@ func (c *MarketingController) MarkOrderItemsOutOfStock(ctx *fiber.Ctx) error {
 // GET /orders/:order_id/out-of-stock
 func (c *MarketingController) GetOrderOutOfStockItems(ctx *fiber.Ctx) error {
 	orderID := ctx.Params("order_id")
+	if ok, err := c.orderAccess(ctx, orderID, false); !ok {
+		return err
+	}
 	productIDs, err := c.repo.GetOrderOutOfStockItems(ctx.Context(), orderID)
 	if err != nil {
 		return response.InternalError(ctx, "could not fetch out-of-stock items")
 	}
 	return response.Success(ctx, fiber.Map{"order_id": orderID, "product_ids": productIDs})
+}
+
+// orderAccess lets the store selling the order and admin through, and with
+// sellerOnly false also its customer and rider; otherwise it answers 404/403
+// and ok is false.
+func (c *MarketingController) orderAccess(ctx *fiber.Ctx, orderID string, sellerOnly bool) (bool, error) {
+	uid, _ := ctx.Locals("user_id").(string)
+	userType, _ := ctx.Locals("user_type").(string)
+	if userType == "admin" {
+		return true, nil
+	}
+	found, customer, seller, rider, err := c.repo.OrderParts(ctx.Context(), orderID, uid)
+	if err != nil {
+		log.Printf("order %s access: %v", orderID, err)
+		return false, response.InternalError(ctx, "could not read the order")
+	}
+	if !found {
+		return false, response.NotFound(ctx, "order not found")
+	}
+	if seller || (!sellerOnly && (customer || rider)) {
+		return true, nil
+	}
+	return false, response.Forbidden(ctx, "this isn't your order")
 }
 
 // POST /restaurant/:restaurant_id/outlets

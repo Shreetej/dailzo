@@ -354,6 +354,10 @@ func (r *VendorSupportRepository) GetComplaintSummary(ctx context.Context, scope
 	return summary, nil
 }
 
+// ErrComplaintRefundElsewhere: refunds and resolving go through the store's
+// refund route, not a status change.
+var ErrComplaintRefundElsewhere = errors.New("refund the customer from the complaint's Refund button")
+
 // UpdateComplaintStatus moves a complaint through the vendor's own workflow.
 // Unlike AdminRepository.ResolveComplaint (admin-only, resolve-only) this
 // accepts any of the app's four states and stays ownership-scoped. refundAmount
@@ -373,6 +377,12 @@ func (r *VendorSupportRepository) UpdateComplaintStatus(
 	if !ok {
 		return fmt.Errorf("invalid complaint status %q", appStatus)
 	}
+	// A store settles a complaint with money only through PartnerRefund,
+	// which caps the amount and records who pays. This route used to write
+	// any refund_amount, a negative one raising the store's own payout.
+	if dbStatus == "resolved" || refundAmount != nil {
+		return ErrComplaintRefundElsewhere
+	}
 
 	// resolved_on/resolved_by only make sense for terminal states; leaving
 	// them NULL for pending/accepted keeps a re-opened complaint from
@@ -391,16 +401,20 @@ func (r *VendorSupportRepository) UpdateComplaintStatus(
 		    resolved_on = $4,
 		    resolved_by = $5,
 		    resolution_notes = COALESCE(NULLIF($6, ''), c.resolution_notes),
-		    refund_amount = COALESCE($7, c.refund_amount),
 		    last_updated_on = CURRENT_TIMESTAMP
 		FROM orders o
 		WHERE c.id = $2
 		  AND c.order_id = o.id
-		  AND (o.restaurant_id = ANY($1) OR o.outlet_id = ANY($1))`
+		  AND (o.restaurant_id = ANY($1) OR o.outlet_id = ANY($1))
+		  -- Only while the complaint is still the store's to answer: not
+		  -- once it is closed, sent to Trdin or taken by a support agent.
+		  AND c.status IN ('open', 'investigating')
+		  AND NOT c.needs_admin
+		  AND c.assigned_agent_id IS NULL`
 
 	result, err := r.db.Exec(ctx, query,
 		scope.AllIDs(), complaintID,
-		dbStatus, resolvedOn, resolvedBy, notes, refundAmount,
+		dbStatus, resolvedOn, resolvedBy, notes,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to update complaint status: %w", err)

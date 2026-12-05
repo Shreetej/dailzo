@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 
+	"dailzo/pkg/market"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -39,9 +41,13 @@ type OptionItem struct {
 // ListOptions returns active items for a set, with labels localized to lang.
 func (r *ConfigRepository) ListOptions(ctx context.Context, setKind, lang string) ([]OptionItem, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT id, set_kind, code, label, sort_order, is_active
-		FROM option_items WHERE set_kind=$1 AND is_active=true
-		ORDER BY sort_order, label`, setKind)
+		SELECT id, set_kind, code, label, sort_order, is_active FROM (
+		  SELECT DISTINCT ON (code) id, set_kind, code, label, sort_order, is_active
+		  FROM option_items
+		  WHERE set_kind=$1 AND (country IS NULL OR country = $2)
+		  ORDER BY code, (country IS NULL)
+		) o WHERE is_active
+		ORDER BY sort_order, label`, setKind, market.Live().Code)
 	if err != nil {
 		return nil, err
 	}
@@ -68,14 +74,16 @@ func (r *ConfigRepository) ListOptions(ctx context.Context, setKind, lang string
 	return items, nil
 }
 
-// UpsertOption creates or updates an option and auto-translates its label.
+// UpsertOption creates or updates an option of the live country's list and
+// auto-translates its label. A list shared by every country gets the live
+// country's own copy of the option, which then wins over the shared one.
 func (r *ConfigRepository) UpsertOption(ctx context.Context, it OptionItem) error {
 	_, err := r.db.Exec(ctx, `
-		INSERT INTO option_items (id, set_kind, code, label, sort_order, is_active)
-		VALUES ($1,$2,$3,$4,$5,$6)
-		ON CONFLICT (set_kind, code) DO UPDATE
+		INSERT INTO option_items (id, set_kind, code, label, sort_order, is_active, country)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		ON CONFLICT (set_kind, code, (coalesce(country, ''))) DO UPDATE
 		SET label=EXCLUDED.label, sort_order=EXCLUDED.sort_order, is_active=EXCLUDED.is_active`,
-		it.ID, it.SetKind, it.Code, it.Label, it.SortOrder, it.IsActive)
+		it.ID, it.SetKind, it.Code, it.Label, it.SortOrder, it.IsActive, market.Live().Code)
 	if err != nil {
 		return err
 	}
@@ -182,7 +190,7 @@ func (r *ConfigRepository) DeleteSection(ctx context.Context, id string) error {
 type Category struct {
 	ID           string  `json:"id"`
 	Name         string  `json:"name"`
-	Kind         string  `json:"kind"`         // 'food' | 'grocery'
+	Kind         string  `json:"kind"` // 'food' | 'grocery'
 	ParentID     *string `json:"parent_id"`
 	ImageURL     *string `json:"image_url"`
 	Description  *string `json:"description"`

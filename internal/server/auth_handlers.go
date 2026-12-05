@@ -1,10 +1,17 @@
 package server
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"log"
 	"net/mail"
+	"os"
 	"strings"
+	"sync"
 
 	"dailzo/internal/api"
 	"dailzo/models"
@@ -27,16 +34,27 @@ func (s *Server) PostAuthLogin(c *fiber.Ctx) error {
 		return response.BadRequest(c, "Email and password are required")
 	}
 
-	// Get user by email (optimized for login - context-based)
-	user, err := s.userRepo.GetUserByEmailForLogin(c.Context(), *req.Email)
-	if err != nil {
-		return response.Unauthorized(c, "Invalid email or password")
+	email := strings.TrimSpace(*req.Email)
+	if ok, resp := s.underLimit(c, repository.ThrottleLogin, email, false); !ok {
+		return resp
 	}
 
-	// Verify password
-	err = bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(*req.Password))
-	if err != nil {
+	// An unknown email is checked against a stand-in password, so it takes
+	// as long to refuse as a wrong password and can't be told apart by time.
+	hash := dummyPasswordHash()
+	user, err := s.userRepo.GetUserByEmailForLogin(c.Context(), email)
+	known := err == nil && user != nil && user.Password != ""
+	if known {
+		hash = []byte(user.Password)
+	}
+	if wrong := bcrypt.CompareHashAndPassword(hash, []byte(*req.Password)) != nil; wrong || !known {
+		if rerr := s.throttle.Record(c.Context(), repository.ThrottleLogin, email); rerr != nil {
+			log.Printf("login: %v", rerr)
+		}
 		return response.Unauthorized(c, "Invalid email or password")
+	}
+	if cerr := s.throttle.Clear(c.Context(), repository.ThrottleLogin, email); cerr != nil {
+		log.Printf("login: %v", cerr)
 	}
 
 	// Generate JWT token
@@ -89,6 +107,10 @@ func (s *Server) PostAuthSignup(c *fiber.Ctx) error {
 		}
 		userType = *req.UserType
 	}
+	// Partners confirm their email with a code first (/auth/signup/start).
+	if userType != "customer" {
+		return response.Error(c, fiber.StatusGone, "USE_EMAIL_CODE", "Update the Trdin Partner app to sign up")
+	}
 
 	// Create user
 	user := models.User{
@@ -129,9 +151,21 @@ func (s *Server) PostAuthSendOtp(c *fiber.Ctx) error {
 
 	var userID, target, otpType string
 	switch {
-	case req.Mobile != nil && *req.Mobile != "":
-		target = *req.Mobile
-		otpType = "mobile"
+	case req.Mobile != nil && strings.TrimSpace(*req.Mobile) != "":
+		target, otpType = strings.TrimSpace(*req.Mobile), "mobile"
+	case req.Email != nil && strings.TrimSpace(*req.Email) != "":
+		target, otpType = strings.TrimSpace(*req.Email), "email"
+	default:
+		return response.BadRequest(c, "Email or mobile is required")
+	}
+	// Counted by what was typed, before looking it up, so an unknown email
+	// reaches the limit exactly when a real one does.
+	if ok, resp := s.underLimit(c, repository.ThrottleSendCode, otpType+":"+target, true); !ok {
+		return resp
+	}
+
+	switch otpType {
+	case "mobile":
 		user, err := s.userRepo.GetUserByMobile(c.Context(), target)
 		if err != nil {
 			id, cErr := s.userRepo.CreateUser(c.Context(), models.User{
@@ -145,23 +179,37 @@ func (s *Server) PostAuthSendOtp(c *fiber.Ctx) error {
 		} else {
 			userID = user.ID
 		}
-	case req.Email != nil && *req.Email != "":
-		target = *req.Email
-		otpType = "email"
+	default:
 		user, err := s.userRepo.GetUserByEmailForLogin(c.Context(), target)
 		if err != nil {
-			return response.NotFound(c, "No account found for this email")
+			// Answer exactly as for a real account, with a stand-in id no
+			// code will ever verify, so this can't be used to find out which
+			// emails have accounts (forgot-password already works this way).
+			return response.Success(c, fiber.Map{
+				"message": "OTP sent successfully",
+				"target":  target,
+				"type":    "email",
+				"user_id": decoyUserID(target),
+			})
 		}
 		userID = user.ID
-	default:
-		return response.BadRequest(c, "Email or mobile is required")
 	}
 
+	sent := fiber.Map{
+		"message": "OTP sent successfully",
+		"target":  target,
+		"type":    otpType,
+		"user_id": userID,
+	}
 	otp, err := s.otpRepo.CreateOTP(c.Context(), userID, otpType)
+	if errors.Is(err, repository.ErrOTPRateLimited) {
+		// The account's own limit, reached through another way of asking:
+		// answering 429 here would show the account exists, so no new code
+		// goes out and the answer is the usual one.
+		log.Printf("send-otp: %s %s: %v", otpType, userID, err)
+		return response.Success(c, sent)
+	}
 	if err != nil {
-		if errors.Is(err, repository.ErrOTPRateLimited) {
-			return response.TooManyRequests(c, err.Error())
-		}
 		return response.InternalError(c, "Failed to create OTP")
 	}
 
@@ -170,18 +218,20 @@ func (s *Server) PostAuthSendOtp(c *fiber.Ctx) error {
 	// console instead) — plug in a real provider there once one is chosen.
 	// Either way, the OTP is already saved above, so a delivery failure here
 	// shouldn't fail the request; it's still verifiable by whoever can see it.
-	if otpType == "email" {
-		_ = utils.SendOTPEmail(target, otp.OTPCode)
-	} else {
-		_ = utils.SendOTPSMS(target, otp.OTPCode)
-	}
+	//
+	// It is sent after the reply, so a real account doesn't answer more
+	// slowly than an unknown email, which would give away that it exists.
+	go func(target, code, kind string) {
+		send := utils.SendOTPSMS
+		if kind == "email" {
+			send = utils.SendOTPEmail
+		}
+		if err := send(target, code); err != nil {
+			log.Printf("send %s sign-in code: %v", kind, err)
+		}
+	}(target, otp.OTPCode, otpType)
 
-	return response.Success(c, fiber.Map{
-		"message": "OTP sent successfully",
-		"target":  target,
-		"type":    otpType,
-		"user_id": userID,
-	})
+	return response.Success(c, sent)
 }
 
 // PostAuthVerifyOtp handles POST /auth/verify-otp
@@ -195,11 +245,15 @@ func (s *Server) PostAuthVerifyOtp(c *fiber.Ctx) error {
 		return response.BadRequest(c, "User ID and OTP are required")
 	}
 
-	// Verify OTP
+	// Guesses are counted by the id asked about, which also covers the
+	// stand-in ids unknown emails get, so they lock exactly like real ones.
+	if ok, resp := s.underLimit(c, repository.ThrottleCheckCode, "otp:"+*req.UserId, true); !ok {
+		return resp
+	}
 	valid, err := s.otpRepo.VerifyOTP(c.Context(), *req.UserId, *req.Otp)
 	if err != nil {
 		if errors.Is(err, repository.ErrOTPLocked) {
-			return response.TooManyRequests(c, err.Error())
+			return response.TooManyRequests(c, tooManyTries)
 		}
 		return response.BadRequest(c, "Invalid or expired OTP")
 	}
@@ -244,25 +298,34 @@ func (s *Server) PostAuthForgotPassword(c *fiber.Ctx) error {
 		return response.BadRequest(c, "A valid email is required")
 	}
 
+	if ok, resp := s.underLimit(c, repository.ThrottleSendCode, "reset:"+email, true); !ok {
+		return resp
+	}
+
 	user, err := s.userRepo.GetUserByEmailForLogin(c.Context(), email)
 	if err != nil {
 		return response.Success(c, fiber.Map{"message": forgotPasswordSentMessage})
 	}
 
 	otp, err := s.otpRepo.CreateOTP(c.Context(), user.ID, repository.OTPTypePasswordReset)
+	if errors.Is(err, repository.ErrOTPRateLimited) {
+		// As in send-otp: a 429 only real accounts get would give them away.
+		log.Printf("forgot-password: %s: %v", user.ID, err)
+		return response.Success(c, fiber.Map{"message": forgotPasswordSentMessage})
+	}
 	if err != nil {
-		if errors.Is(err, repository.ErrOTPRateLimited) {
-			return response.TooManyRequests(c, err.Error())
-		}
 		return response.InternalError(c, "Failed to create reset code")
 	}
 
-	// Unlike the login OTP's best-effort send, a reset code nobody receives
-	// leaves the user stuck, so surface the failure and let them retry.
-	if err := utils.SendPasswordResetEmail(email, otp.OTPCode); err != nil {
-		log.Printf("forgot-password: send reset email for user %s: %v", user.ID, err)
-		return response.InternalError(c, "Couldn't send the reset email, please try again")
-	}
+	// Sent after the reply, and a failure is only logged: an answer that
+	// waited on the mail server, or reported it down, would differ from an
+	// unknown email's and show that the account exists. The person can ask
+	// again if no email comes.
+	go func(userID, code string) {
+		if err := utils.SendPasswordResetEmail(email, code); err != nil {
+			log.Printf("forgot-password: send reset email for user %s: %v", userID, err)
+		}
+	}(user.ID, otp.OTPCode)
 
 	return response.Success(c, fiber.Map{"message": forgotPasswordSentMessage})
 }
@@ -282,6 +345,11 @@ func (s *Server) PostAuthResetPassword(c *fiber.Ctx) error {
 		return response.BadRequest(c, "Password must be at least 8 characters")
 	}
 
+	// Guesses are counted by the email typed, so an unknown email locks
+	// exactly like a real one.
+	if ok, resp := s.underLimit(c, repository.ThrottleCheckCode, "reset:"+email, true); !ok {
+		return resp
+	}
 	// Same message as a wrong code, so an unknown email isn't distinguishable.
 	user, err := s.userRepo.GetUserByEmailForLogin(c.Context(), email)
 	if err != nil {
@@ -291,7 +359,7 @@ func (s *Server) PostAuthResetPassword(c *fiber.Ctx) error {
 	valid, err := s.otpRepo.VerifyPasswordResetOTP(c.Context(), user.ID, code)
 	if err != nil {
 		if errors.Is(err, repository.ErrOTPLocked) {
-			return response.TooManyRequests(c, err.Error())
+			return response.TooManyRequests(c, tooManyTries)
 		}
 		return response.BadRequest(c, "Invalid or expired reset code")
 	}
@@ -419,3 +487,62 @@ func (s *Server) PatchAuthFCMToken(c *fiber.Ctx) error {
 func (s *Server) PostAuthLogout(c *fiber.Ctx) error {
 	return response.SuccessWithMessage(c, "logged out", nil)
 }
+
+// decoyUserID is a stable stand-in id for an email with no account: the
+// same email always gets the same one. It has the shape of a real user id
+// (see repository.GetIdToRecord: "USR", a creation time in nanoseconds and
+// a sequence number), so it can't be told from one.
+func decoyUserID(email string) string {
+	mac := hmac.New(sha256.New, []byte(os.Getenv("JWT_SECRET")))
+	mac.Write([]byte(strings.ToLower(strings.TrimSpace(email))))
+	sum := mac.Sum(nil)
+	// A creation time during 2026, before this was written.
+	const from, span = int64(1767225600) * 1e9, int64(28857600) * 1e9
+	nanos := from + int64(binary.BigEndian.Uint64(sum[:8])%uint64(span))
+	seq := 1 + binary.BigEndian.Uint16(sum[8:10])%40
+	return fmt.Sprintf("USR%d%d", nanos, seq)
+}
+
+// tooManyTries is the one answer every sign-in limit gives, whichever limit
+// it was and whether or not the account exists.
+const tooManyTries = "Too many tries. Please wait a few minutes and try again."
+
+// underLimit checks key against rule, counting this attempt when count is
+// set (a wrong password is counted only once it's known to be wrong), and
+// reports whether the handler may go on; when not, resp is the reply sent.
+func (s *Server) underLimit(c *fiber.Ctx, rule repository.ThrottleRule, key string, count bool) (ok bool, resp error) {
+	return checkLimit(c, s.throttle, rule, key, count)
+}
+
+func checkLimit(c *fiber.Ctx, throttle *repository.AuthThrottle, rule repository.ThrottleRule, key string, count bool) (ok bool, resp error) {
+	var err error
+	if count {
+		ok, err = throttle.Take(c.Context(), rule, key)
+	} else {
+		var blocked bool
+		blocked, err = throttle.Blocked(c.Context(), rule, key)
+		ok = !blocked
+	}
+	if err != nil {
+		log.Printf("sign-in limit %s: %v", rule.Action, err)
+		return false, response.InternalError(c, "Something went wrong, please try again")
+	}
+	if !ok {
+		return false, response.TooManyRequests(c, tooManyTries)
+	}
+	return true, nil
+}
+
+// dummyPasswordHash is a hash of a random password at the cost real ones
+// use, made once, for checking passwords typed for unknown emails.
+var dummyPasswordHash = sync.OnceValue(func() []byte {
+	pw := make([]byte, 32)
+	if _, err := rand.Read(pw); err != nil {
+		panic(fmt.Errorf("login: crypto/rand unavailable: %w", err))
+	}
+	h, err := bcrypt.GenerateFromPassword(pw, 12)
+	if err != nil {
+		panic(fmt.Errorf("login: stand-in password hash: %w", err))
+	}
+	return h
+})

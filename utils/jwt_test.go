@@ -42,11 +42,15 @@ func TestParseJWT_RejectsTamperedToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateJWT returned error: %v", err)
 	}
-	// Flip the last character of the signature — must not still verify.
-	tampered := token[:len(token)-1] + "x"
-	if tampered == token {
-		t.Skip("token ended in 'x' already, cannot construct a tampered variant this way")
+	// Change a character in the middle of the signature — must not still
+	// verify. (The last character carries only 2 bits of the signature, so
+	// changing it can leave the signature bytes as they were.)
+	i := len(token) - 10
+	c := byte('A')
+	if token[i] == 'A' {
+		c = 'B'
 	}
+	tampered := token[:i] + string(c) + token[i+1:]
 	if _, err := ParseJWT(tampered); err == nil {
 		t.Fatal("ParseJWT accepted a token with a tampered signature")
 	}

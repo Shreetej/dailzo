@@ -2,7 +2,10 @@ package payments
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"dailzo/models"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,11 +19,26 @@ import (
 //   - amount with fractional part .09  -> failed
 //   - anything else                    -> captured immediately
 //
-// Refund always succeeds. Poll reports captured. VerifyWebhook treats a
-// non-empty signature as valid and expects a JSON body it can normalize.
-type MockGateway struct{}
+// Refund always succeeds. Poll reports captured. VerifyWebhook accepts only a
+// body signed with the webhook secret: hex HMAC-SHA256 of the raw body in
+// X-Signature. With no secret every webhook is refused.
+//
+// The mock moves no money, so main.go only plugs it in when
+// PAYMENTS_MOCK_GATEWAY=on (test environments).
+type MockGateway struct {
+	webhookSecret []byte
+}
 
-func NewMockGateway() *MockGateway { return &MockGateway{} }
+func NewMockGateway(webhookSecret string) *MockGateway {
+	return &MockGateway{webhookSecret: []byte(webhookSecret)}
+}
+
+// SignMockWebhook is the X-Signature for a mock webhook body.
+func SignMockWebhook(secret string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return hex.EncodeToString(mac.Sum(nil))
+}
 
 func (m *MockGateway) Name() string { return models.GatewayMock }
 
@@ -57,8 +75,12 @@ func (m *MockGateway) Poll(_ context.Context, txnID string) (string, error) {
 }
 
 func (m *MockGateway) VerifyWebhook(signature string, body []byte) (WebhookEvent, error) {
-	if signature == "" {
-		return WebhookEvent{}, errors.New("mock webhook: missing signature")
+	if len(m.webhookSecret) == 0 {
+		return WebhookEvent{}, errors.New("mock webhook: no webhook secret is set")
+	}
+	want := SignMockWebhook(string(m.webhookSecret), body)
+	if signature == "" || !hmac.Equal([]byte(signature), []byte(want)) {
+		return WebhookEvent{}, errors.New("mock webhook: bad signature")
 	}
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil {

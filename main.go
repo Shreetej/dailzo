@@ -16,6 +16,7 @@ import (
 	"dailzo/pkg/storage"
 	"dailzo/repository"
 	"dailzo/routes"
+	"dailzo/utils"
 	"errors"
 	"fmt"
 	"net/url"
@@ -60,16 +61,8 @@ func main() {
 	otpRepo := repository.NewOTPRepository(db.DB)
 	addressRepo := repository.NewAddressRepository(db.DB)
 	foodProductRepo := repository.NewFoodProductRepository(db.DB)
-	productVariantRepo := repository.NewProductVariantRepository(db.DB)
-	paymentRepo := repository.NewPaymentRepository(db.DB)
 	orderRepo := repository.NewOrderRepository(db.DB)
-	orderItemRepo := repository.NewOrderItemRepository(db.DB)
-	payMethodRepo := repository.NewPaymentMethodRepository(db.DB)
 	ratingRepo := repository.NewRatingRepository(db.DB)
-	refundRepo := repository.NewRefundRepository(db.DB)
-	restaurantRepo := repository.NewRestaurantRepository(db.DB)
-	consentRepo := repository.NewConsentRepository(db.DB)
-	offerRepo := repository.NewOfferRepository(db.DB)
 
 	// New repositories for v1 API
 	deliveryRepo := repository.NewDeliveryRepository(db.DB)
@@ -92,20 +85,10 @@ func main() {
 	configController := controllers.NewConfigController(configRepo)
 
 	// ─── Legacy Controllers ─────────────────────────────────────────────
-	consentController := controllers.NewConsentController(consentRepo)
-	emailController := controllers.NewEmailControllerWithConsent(consentController)
-	offerController := controllers.NewOfferController(offerRepo)
 	userController := controllers.NewUserController(userRepo, otpRepo)
 	addressController := controllers.NewAddressController(addressRepo)
 	foodProductController := controllers.NewFoodProductController(foodProductRepo, translationRepo)
-	productVariantController := controllers.NewProductVariantController(productVariantRepo, foodProductRepo)
-	paymentController := controllers.NewPaymentController(paymentRepo)
-	orderController := controllers.NewOrderController(orderRepo)
-	orderItemController := controllers.NewOrderItemController(orderItemRepo)
-	payMethodController := controllers.NewPaymentMethodController(payMethodRepo)
 	ratingController := controllers.NewRatingController(ratingRepo)
-	refundController := controllers.NewRefundController(refundRepo)
-	restaurantController := controllers.NewRestaurantController(restaurantRepo)
 	marketingRepo := repository.NewMarketingRepository(db.DB)
 	registrationRepo := repository.NewRegistrationRepository(db.DB)
 	marketingController := controllers.NewMarketingController(marketingRepo, registrationRepo)
@@ -127,6 +110,11 @@ func main() {
 		media = store // a nil *Store in the interface would not compare nil
 	}
 	mediaController := controllers.NewMediaController(media)
+	var joinFiles repository.JoinFiles
+	var fileLinks controllers.FileLinks
+	if store != nil {
+		joinFiles, fileLinks = store, store
+	}
 	// Trdin Assist: the customer chat, answered from help topics, with a
 	// hand-off to a person (agents are admins).
 	supportController := controllers.NewSupportController(repository.NewSupportRepository(db.DB), nil)
@@ -134,12 +122,14 @@ func main() {
 	// Fees and VAT are a server-owned policy an admin edits, not constants in
 	// the mobile apps.
 	billingRepo := repository.NewBillingRepository(db.DB)
-	storefrontController := controllers.NewStorefrontController(storefrontRepo, translationRepo, vendorSupportRepo, billingRepo)
+	storefrontController := controllers.NewStorefrontController(storefrontRepo, translationRepo, vendorSupportRepo, billingRepo,
+		repository.NewPaymentV2Repository(db.DB))
 
 	// Vendor "Product Intelligence" analytics (top products/categories,
 	// low sellers) aggregated from orders.items jsonb.
 	analyticsRepo := repository.NewAnalyticsRepository(db.DB)
 	analyticsController := controllers.NewAnalyticsController(analyticsRepo)
+	onboardingController := controllers.NewOnboardingController(repository.NewOnboardingRepository(db.DB))
 
 	// Delivery-partner intelligence (earnings, SLA, peak-time insights, payout).
 	deliveryAnalyticsRepo := repository.NewDeliveryAnalyticsRepository(db.DB)
@@ -148,8 +138,15 @@ func main() {
 	// Payments redesign (docs/PAYMENTS_REDESIGN.md): immediate-capture + COD,
 	// gateway behind an interface (mock until HyperPay/PayTabs creds exist).
 	paymentV2Repo := repository.NewPaymentV2Repository(db.DB)
-	paymentGateways := map[string]payments.Gateway{
-		models.GatewayMock: payments.NewMockGateway(),
+	// The mock gateway takes card payments without moving any money, so it
+	// is plugged in only where PAYMENTS_MOCK_GATEWAY=on (test environments);
+	// elsewhere card payments answer "no payment gateway configured" until a
+	// real one is added. Its webhooks must be signed with
+	// MOCK_WEBHOOK_SECRET.
+	paymentGateways := map[string]payments.Gateway{}
+	if os.Getenv("PAYMENTS_MOCK_GATEWAY") == "on" {
+		paymentGateways[models.GatewayMock] = payments.NewMockGateway(os.Getenv("MOCK_WEBHOOK_SECRET"))
+		log.Warn().Msg("payments: mock card gateway is on (no money moves)")
 	}
 	paymentV2Controller := controllers.NewPaymentV2Controller(paymentV2Repo, paymentGateways, models.GatewayMock)
 	adminPartnerController := controllers.NewAdminPartnerController(adminRepo)
@@ -161,11 +158,15 @@ func main() {
 	go hub.Run()
 
 	// ─── v1 API Server (implements OpenAPI ServerInterface) ─────────────
+	authThrottle := repository.NewAuthThrottle(db.DB, cfg.JWTSecret)
 	apiServer := server.NewServer(
 		userRepo, orderRepo, foodProductRepo,
 		deliveryRepo, deliveryVendorRepo, groceryRepo, adminRepo, otpRepo,
+		authThrottle,
 		hub, store,
 	)
+	// Partner accounts are made once the email's owner types the code sent.
+	signupCodes := server.NewSignupCodes(userRepo, repository.NewPendingSignupRepository(db.DB, cfg.JWTSecret), authThrottle)
 
 	// ─── Payment background jobs (docs/PAYMENTS_REDESIGN.md) ────────────
 	// Reconciliation on the configured cadence + status-poll backstop for
@@ -174,12 +175,56 @@ func main() {
 	go payments.StartReconciliationScheduler(jobCtx, paymentV2Repo)
 	go payments.StartStatusPollBackstop(jobCtx, paymentV2Repo, paymentGateways, 2*time.Minute, 10*time.Minute)
 
+	// Phone notifications for Trdin's steps, when FCM credentials are here.
+	if _, err := os.Stat(utils.FCMCredentialsFile); err == nil {
+		repository.PushNotify = utils.SendNotification
+	} else {
+		log.Warn().Msg("FCM credentials not found: Trdin notices are not pushed")
+	}
+
+	// Order rules (auto-cancel, store and fleet warnings) and timed partner
+	// actions ending, once a minute. An advisory lock keeps it to one
+	// instance at a time.
+	orderControlRepo := repository.NewOrderControlRepository(db.DB)
+	trdinControl := controllers.NewTrdinControlController(orderControlRepo, repository.NewPartnerActionsRepository(db.DB))
+	go func() {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-jobCtx.Done():
+				return
+			case <-t.C:
+				runCtx, cancel := context.WithTimeout(jobCtx, 50*time.Second)
+				if err := orderControlRepo.RunRules(runCtx); err != nil {
+					log.Error().Err(err).Msg("order rules run failed")
+				}
+				cancel()
+			}
+		}
+	}()
+
 	// ─── Fiber App ──────────────────────────────────────────────────────
+	// Behind Railway's edge every request arrives from the edge, so without
+	// this the per-address limits below (and sign-in limits' logs) would see
+	// one address for all users. The edge replaces X-Real-IP with the real
+	// client's address on every request, so a caller can't fake it there.
+	// CLIENT_IP_HEADER overrides it; locally, with no proxy, it stays off,
+	// since a caller could then set the header to anything.
+	clientIPHeader := os.Getenv("CLIENT_IP_HEADER")
+	if clientIPHeader == "" && os.Getenv("RAILWAY_ENVIRONMENT") != "" {
+		clientIPHeader = "X-Real-IP"
+	}
+	if clientIPHeader == "-" {
+		clientIPHeader = ""
+	}
 	app := fiber.New(fiber.Config{
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
-		IdleTimeout:  60 * time.Second,
-		BodyLimit:    10 * 1024 * 1024, // 10 MB
+		ProxyHeader:        clientIPHeader,
+		EnableIPValidation: true,
+		ReadTimeout:        15 * time.Second,
+		WriteTimeout:       15 * time.Second,
+		IdleTimeout:        60 * time.Second,
+		BodyLimit:          10 * 1024 * 1024, // 10 MB
 		ErrorHandler: func(c *fiber.Ctx, err error) error {
 			code := fiber.StatusInternalServerError
 			if e, ok := err.(*fiber.Error); ok {
@@ -268,23 +313,9 @@ func main() {
 	app.Get("/health", healthCheck)
 
 	// ─── Legacy Routes (/api) ───────────────────────────────────────────
-	routes.SetupRoutes(
-		app,
-		userController,
-		addressController,
-		foodProductController,
-		productVariantController,
-		paymentController,
-		orderController,
-		orderItemController,
-		payMethodController,
-		ratingController,
-		refundController,
-		restaurantController,
-		emailController,
-		offerController,
-		marketingController,
-	)
+	// Only what the customer app still calls: its own addresses, favourites
+	// and rating an order it received. Everything else moved to /api/v1.
+	routes.SetupRoutes(app, userController, addressController, ratingController)
 
 	// ─── v1 API Routes (/api/v1) ────────────────────────────────────────
 	v1 := app.Group("/api/v1")
@@ -301,8 +332,12 @@ func main() {
 		"/api/v1/is-user-registered":   true,
 	}
 	jwtHandler := middleware.JWTMiddleware()
+	// Every /api/v1/admin route is admin only, before any route is matched.
+	// v1Auth's prefix check below only runs for the generated handlers,
+	// which are registered last, so explicit routes once slipped past it.
+	v1.Use("/admin", jwtHandler, middleware.AdminOnly())
 	v1Auth := func(c *fiber.Ctx) error {
-		if publicV1Paths[c.Path()] {
+		if publicV1Paths[strings.ToLower(c.Path())] {
 			return c.Next()
 		}
 		// The generated /admin/* routes (approvals, partners, complaints, KPIs)
@@ -315,7 +350,7 @@ func main() {
 		if !middleware.AuthenticateRequest(c) {
 			return nil // 401 already written
 		}
-		if strings.HasPrefix(c.Path(), "/api/v1/admin/") {
+		if strings.HasPrefix(strings.ToLower(c.Path()), "/api/v1/admin") {
 			userType, _ := c.Locals("user_type").(string)
 			if userType != "admin" {
 				return response.Forbidden(c, "Insufficient permissions")
@@ -355,8 +390,8 @@ func main() {
 	// Billing policy + the priced cart. The apps render these rather than
 	// computing fees or VAT themselves.
 	v1.Get("/config/billing", storefrontController.GetBillingConfig)
-	v1.Get("/admin/billing-config", jwtHandler, storefrontController.ListBillingConfigs)
-	v1.Put("/admin/billing-config/:region", jwtHandler, storefrontController.UpdateBillingConfig)
+	v1.Get("/admin/billing-config", jwtHandler, middleware.AdminOnly(), storefrontController.ListBillingConfigs)
+	v1.Put("/admin/billing-config/:region", jwtHandler, middleware.AdminOnly(), storefrontController.UpdateBillingConfig)
 	v1.Get("/cart/quote", jwtHandler, storefrontController.GetCartQuote)
 	// Prices the lines the client is displaying, so the bill can't disagree
 	// with the list above it when the local and server carts drift apart.
@@ -438,7 +473,7 @@ func main() {
 	v1.Get("/grocery/payout-summary", jwtHandler, deliveryQueue.GetGroceryPayoutSummary)
 	// Customer search-demand logging (feeds vendor unmet-demand). Public —
 	// search demand is often pre-login/anonymous; user_id is captured when present.
-	v1.Post("/search-log", analyticsController.LogSearch)
+	v1.Post("/search-log", middleware.OptionalJWTMiddleware(), analyticsController.LogSearch)
 
 	// Delivery vendor (fleet/agency) — the caller's own profile (which
 	// includes their invite_code once approved) and their own riders' review
@@ -450,8 +485,12 @@ func main() {
 	v1.Post("/delivery-vendor/riders/:id/reject", jwtHandler, deliveryQueue.PostDeliveryVendorRidersReject)
 	v1.Get("/delivery-vendor/riders/active", jwtHandler, deliveryQueue.GetDeliveryVendorRidersActive)
 	v1.Get("/delivery-vendor/riders/suspended", jwtHandler, deliveryQueue.GetDeliveryVendorRidersSuspended)
-	v1.Post("/delivery-vendor/riders/:id/suspend", jwtHandler, deliveryQueue.PostDeliveryVendorRidersSuspend)
-	v1.Post("/delivery-vendor/riders/:id/reinstate", jwtHandler, deliveryQueue.PostDeliveryVendorRidersReinstate)
+	// Suspend and reinstate go through Trdin's partner actions: a fleet
+	// can't lift Trdin's suspension, nor suspend again a rider Trdin
+	// reinstated on appeal.
+	v1.Post("/delivery-vendor/riders/:id/suspend", jwtHandler, trdinControl.FleetSuspend)
+	v1.Post("/delivery-vendor/riders/:id/reinstate", jwtHandler, trdinControl.FleetReinstate)
+	v1.Post("/delivery-vendor/riders/:id/release-order", jwtHandler, trdinControl.FleetRelease)
 	// Complaints on orders this fleet's own riders delivered — resolve
 	// (service-level, no refund authority), escalate (hand off to platform
 	// admin), or log an investigation update without closing it.
@@ -468,6 +507,39 @@ func main() {
 	v1.Get("/delivery-vendor/rewards", jwtHandler, fleetRewardsController.Get)
 	v1.Put("/delivery-vendor/rewards", jwtHandler, fleetRewardsController.Save)
 	v1.Get("/delivery/rewards", jwtHandler, fleetRewardsController.ForRider)
+	// Rider shifts are set by Trdin admin (common shifts, or a fleet's own);
+	// riders book them and fleet owners see who booked.
+	shifts := controllers.NewShiftController(repository.NewShiftRepository(db.DB))
+	// Trdin's final say: live orders, order rules, partner actions, appeals.
+	v1.Get("/admin/live-orders", jwtHandler, middleware.AdminOnly(), trdinControl.Live)
+	v1.Get("/admin/live-orders/:id", jwtHandler, middleware.AdminOnly(), trdinControl.Order)
+	v1.Get("/admin/live-orders/:id/riders", jwtHandler, middleware.AdminOnly(), trdinControl.OnlineRiders)
+	v1.Post("/admin/live-orders/:id/assign", jwtHandler, middleware.AdminOnly(), trdinControl.Assign)
+	v1.Post("/admin/live-orders/:id/reoffer", jwtHandler, middleware.AdminOnly(), trdinControl.Reoffer)
+	v1.Post("/admin/live-orders/:id/release", jwtHandler, middleware.AdminOnly(), trdinControl.Release)
+	v1.Post("/admin/live-orders/:id/cancel", jwtHandler, middleware.AdminOnly(), trdinControl.Cancel)
+	v1.Get("/admin/order-rules", jwtHandler, middleware.AdminOnly(), trdinControl.Rules)
+	v1.Put("/admin/order-rules", jwtHandler, middleware.AdminOnly(), trdinControl.SaveRules)
+	v1.Get("/admin/partner-control", jwtHandler, middleware.AdminOnly(), trdinControl.Partners)
+	v1.Get("/admin/partner-control/:type/:id", jwtHandler, middleware.AdminOnly(), trdinControl.History)
+	v1.Post("/admin/partner-control/:type/:id", jwtHandler, middleware.AdminOnly(), trdinControl.Act)
+	v1.Post("/admin/partner-actions/:id/lift", jwtHandler, middleware.AdminOnly(), trdinControl.Lift)
+	v1.Get("/admin/appeals", jwtHandler, middleware.AdminOnly(), trdinControl.Appeals)
+	v1.Post("/admin/appeals/:id/decide", jwtHandler, middleware.AdminOnly(), trdinControl.Decide)
+	v1.Get("/partner/notices", jwtHandler, trdinControl.Notices)
+	v1.Post("/partner/notices/:id/acknowledge", jwtHandler, trdinControl.Acknowledge)
+	v1.Post("/partner/notices/:id/appeal", jwtHandler, trdinControl.Appeal)
+	v1.Post("/vendor/orders/:id/ask-rider", jwtHandler, trdinControl.AskForRider)
+	v1.Get("/admin/shifts", jwtHandler, middleware.AdminOnly(), shifts.Overview)
+	v1.Post("/admin/shifts", jwtHandler, middleware.AdminOnly(), shifts.Create)
+	v1.Get("/admin/shifts/fleets/:id", jwtHandler, middleware.AdminOnly(), shifts.Fleet)
+	v1.Put("/admin/shifts/fleets/:id", jwtHandler, middleware.AdminOnly(), shifts.FleetMode)
+	v1.Put("/admin/shifts/:id", jwtHandler, middleware.AdminOnly(), shifts.Update)
+	v1.Delete("/admin/shifts/:id", jwtHandler, middleware.AdminOnly(), shifts.Delete)
+	v1.Get("/delivery/shift-week", jwtHandler, middleware.DeliveryOnly(), shifts.RiderWeek)
+	v1.Post("/delivery/shift-week/:shiftId/book", jwtHandler, middleware.DeliveryOnly(), shifts.Book)
+	v1.Post("/delivery/shift-week/:shiftId/cancel", jwtHandler, middleware.DeliveryOnly(), shifts.Cancel)
+	v1.Get("/delivery-vendor/shift-week", jwtHandler, shifts.FleetWeek)
 	v1.Get("/delivery-vendor/complaints", jwtHandler, deliveryQueue.GetDeliveryVendorComplaints)
 	v1.Post("/delivery-vendor/complaints/:id/resolve", jwtHandler, deliveryQueue.PostDeliveryVendorComplaintsResolve)
 	v1.Post("/delivery-vendor/complaints/:id/escalate", jwtHandler, deliveryQueue.PostDeliveryVendorComplaintsEscalate)
@@ -526,6 +598,7 @@ func main() {
 	v1.Get("/delivery/available", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.GetDeliveryAvailable)
 	v1.Post("/delivery/available/:orderId/claim", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.PostDeliveryAvailableClaim)
 	v1.Post("/delivery/available/:orderId/skip", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.PostDeliveryAvailableSkip)
+	v1.Post("/delivery/orders/:orderId/arrived", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.PostDeliveryArrivedStore)
 	v1.Get("/delivery/trips", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.GetDeliveryTrips)
 	// Live location ping -> feeds the websocket hub so /ws/delivery/track/:orderId
 	// actually pushes something (see PostDeliveryLocation doc comment).
@@ -540,9 +613,9 @@ func main() {
 	v1.Post("/payments", jwtHandler, paymentV2Controller.CreatePayment)
 	v1.Get("/payments", jwtHandler, paymentV2Controller.ListPayments)
 	v1.Get("/payments/:id", jwtHandler, paymentV2Controller.GetPayment)
-	v1.Post("/payments/:id/refund", jwtHandler, paymentV2Controller.Refund)
+	v1.Post("/payments/:id/refund", jwtHandler, middleware.AdminOnly(), paymentV2Controller.Refund)
 	v1.Post("/payments/:id/cod/collect", jwtHandler, paymentV2Controller.CODCollect)
-	v1.Post("/payments/:id/cod/reconcile", jwtHandler, paymentV2Controller.CODReconcile)
+	v1.Post("/payments/:id/cod/reconcile", jwtHandler, middleware.AdminOnly(), paymentV2Controller.CODReconcile)
 	v1.Get("/admin/reconciliation/config", jwtHandler, middleware.AdminOnly(), paymentV2Controller.GetReconConfig)
 	v1.Put("/admin/reconciliation/config", jwtHandler, middleware.AdminOnly(), paymentV2Controller.UpdateReconConfig)
 	v1.Get("/admin/reconciliation/runs", jwtHandler, middleware.AdminOnly(), paymentV2Controller.ListReconRuns)
@@ -560,7 +633,13 @@ func main() {
 	v1.Put("/admin/partners/:id/commission", jwtHandler, middleware.AdminOnly(), adminPartnerController.PutCommission)
 	v1.Get("/admin/reports/timeseries", jwtHandler, middleware.AdminOnly(), adminPartnerController.GetRevenueTimeseries)
 	v1.Get("/admin/search-demand/unmet", jwtHandler, middleware.AdminOnly(), analyticsController.AdminUnmetDemand)
-	v1.Post("/admin/search-demand/unmet/notify", jwtHandler, middleware.AdminOnly(), analyticsController.AdminNotifyUnmetDemand)
+	// Onboarding: partners who haven't finished joining, with Trdin's calls
+	// and email reminders to them.
+	v1.Get("/admin/onboarding", jwtHandler, middleware.AdminOnly(), onboardingController.Board)
+	v1.Post("/admin/onboarding/:userId/remind", jwtHandler, middleware.AdminOnly(), onboardingController.Remind)
+	v1.Post("/admin/onboarding/:userId/call", jwtHandler, middleware.AdminOnly(), onboardingController.Call)
+	v1.Post("/admin/onboarding/:userId/take-off", jwtHandler, middleware.AdminOnly(), onboardingController.TakeOff)
+	v1.Post("/admin/onboarding/:userId/put-back", jwtHandler, middleware.AdminOnly(), onboardingController.PutBack)
 
 	// Restaurant registration flow used by the Partner app.
 	// Unified vendor onboarding (restaurant/grocery/delivery) — JWT-scoped.
@@ -604,8 +683,22 @@ func main() {
 	v1.Put("/admin/support/settings", jwtHandler, middleware.AdminOnly(), desk.SaveSettings)
 	adminHome := controllers.NewAdminHomeController(repository.NewAdminHomeRepository(db.DB))
 	v1.Get("/admin/today", jwtHandler, middleware.AdminOnly(), adminHome.Today)
+	adminReports := controllers.NewAdminReportsController(repository.NewAdminReportsRepository(db.DB))
+	v1.Get("/admin/reports", jwtHandler, middleware.AdminOnly(), adminReports.Report)
 	v1.Get("/admin/partners/:id/summary", jwtHandler, middleware.AdminOnly(), adminHome.Partner)
 	v1.Post("/vendor/register", jwtHandler, registrationController.RegisterVendor)
+	v1.Post("/auth/signup/start", signupCodes.Start)
+	v1.Post("/auth/signup/resend", signupCodes.Resend)
+	v1.Post("/auth/signup/confirm", signupCodes.Confirm)
+	// Partners join in steps saved after each one (canvas p15), with their
+	// country's documents and formats (pkg/market).
+	joinController := controllers.NewJoinController(repository.NewJoinRepository(db.DB, joinFiles), configRepo, fileLinks)
+	v1.Get("/join/spec", jwtHandler, joinController.Spec)
+	v1.Get("/join/draft", jwtHandler, joinController.Draft)
+	v1.Put("/join/draft/:step", jwtHandler, joinController.Save)
+	v1.Post("/join/submit", jwtHandler, joinController.Submit)
+	v1.Get("/admin/approvals/:id/application", jwtHandler, middleware.AdminOnly(), joinController.Application)
+	v1.Post("/admin/approvals/:id/ask-fix", jwtHandler, middleware.AdminOnly(), joinController.AskFix)
 	v1.Get("/vendor/registration", jwtHandler, registrationController.GetVendorRegistration)
 	// All of these previously had no auth at all — any caller could read or
 	// overwrite any restaurant's registration/payment data by guessing
@@ -642,7 +735,37 @@ func main() {
 		}
 		return fiber.ErrUpgradeRequired
 	})
-	app.Get("/ws/delivery/track/:orderId", websocket.New(ws.TrackDeliveryHandler(hub)))
+	// Live tracking shows where the rider is, so only the order's customer,
+	// the store selling it, its rider and admin may watch. It used to take
+	// anyone, signed in or not. A browser or app that can't set headers on
+	// a websocket sends the token as ?token=.
+	trackGuard := func(c *fiber.Ctx) error {
+		if c.Get("Authorization") == "" && c.Query("token") != "" {
+			c.Request().Header.Set("Authorization", "Bearer "+c.Query("token"))
+		}
+		if !middleware.AuthenticateRequest(c) {
+			return nil // 401 already written
+		}
+		orderID := c.Params("orderId")
+		uid, _ := c.Locals("user_id").(string)
+		userType, _ := c.Locals("user_type").(string)
+		order, err := paymentV2Repo.OrderForPayment(c.Context(), orderID)
+		if errors.Is(err, repository.ErrOrderNotFound) {
+			return response.NotFound(c, "order not found")
+		}
+		if err != nil {
+			log.Error().Err(err).Str("order", orderID).Msg("track: read order")
+			return response.InternalError(c, "could not read the order")
+		}
+		if order.CanSee(uid, userType) {
+			return c.Next()
+		}
+		if _, seller, _, err := storefrontRepo.OrderActor(c.Context(), orderID, uid); err == nil && seller {
+			return c.Next()
+		}
+		return response.Forbidden(c, "this isn't your order")
+	}
+	app.Get("/ws/delivery/track/:orderId", trackGuard, websocket.New(ws.TrackDeliveryHandler(hub)))
 
 	// ─── Graceful Shutdown ──────────────────────────────────────────────
 	go func() {

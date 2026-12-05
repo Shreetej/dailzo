@@ -111,7 +111,7 @@ SELECT rs.id, rs.name, coalesce(rs.cuisines,''), coalesce(rs.delivery_time,''), 
        coalesce((SELECT vr.payload FROM vendor_registrations vr WHERE vr.user_id = $1), '{}'::jsonb),
        coalesce((SELECT jsonb_build_object('bank_name', rr.payload->>'bank_name',
                                            'account_number', rr.payload->>'bank_account_number')
-                 FROM restaurant_registrations rr WHERE rr.id = rs.id), '{}'::jsonb)
+                 FROM restaurant_registrations rr WHERE rr.id = rs.id AND rr.user_id = $1), '{}'::jsonb)
 FROM restaurants rs WHERE trim(rs.created_by) = trim($1)
 ORDER BY rs.created_on LIMIT 1`, userID).Scan(
 		&b.ID, &b.Name, &cuisines, &b.DeliveryTime, &b.ImagePath, &b.Rating, &b.TotalRatings, &b.KYCStatus,

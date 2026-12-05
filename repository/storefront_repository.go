@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -78,7 +79,10 @@ func (r *StorefrontRepository) GetProducts(ctx context.Context, categoryID, outl
 		LEFT JOIN grocery_profiles gp ON fp.outlet_id = gp.id
 		WHERE fp.is_active = true
 		  AND (fp.restaurant_id IS NULL OR r.is_active = true)
-		  AND (fp.outlet_id IS NULL OR gp.is_active = true)`
+		  AND (fp.outlet_id IS NULL OR gp.is_active = true)
+		  AND NOT EXISTS (SELECT 1 FROM partner_actions a WHERE a.partner_type IN ('restaurant', 'grocery')
+		                  AND a.partner_id IN (fp.restaurant_id, fp.outlet_id) AND a.action = 'stop_orders'
+		                  AND ` + liveActionSQL + `)`
 	args := []any{}
 	i := 1
 	if categoryID != "" {
@@ -157,6 +161,8 @@ func checkDishTimes(name, rawTimes string, now time.Time) error {
 
 // GetRestaurants lists seeded restaurants for the food home / detail lookup.
 func (r *StorefrontRepository) GetRestaurants(ctx context.Context) ([]map[string]any, error) {
+	// Restaurants Trdin stopped taking orders from are left out too: the
+	// customer app has no "closed" state to show them in.
 	// is_active excludes restaurants whose vendor registration hasn't been
 	// approved yet (see repository/registration_repository.go
 	// createOperationalProfile) — this query previously had no filter at
@@ -169,8 +175,10 @@ func (r *StorefrontRepository) GetRestaurants(ctx context.Context) ([]map[string
 		SELECT id, name, image_path, cuisines, delivery_time, location, address,
 		       COALESCE(rating, 0)::float8 AS rating,
 		       COALESCE(total_ratings, 0)  AS total_ratings
-		FROM restaurants
+		FROM restaurants r
 		WHERE is_active = true
+		  AND NOT EXISTS (SELECT 1 FROM partner_actions a WHERE a.partner_type = 'restaurant' AND a.partner_id = r.id
+		                  AND a.action = 'stop_orders' AND `+liveActionSQL+`)
 		ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -394,20 +402,37 @@ func canonicalOptionIDsJSON(ids []string) (string, error) {
 	return string(encoded), nil
 }
 
-// SetCartItemQty sets an absolute quantity; qty<=0 deletes the line.
-func (r *StorefrontRepository) SetCartItemQty(ctx context.Context, itemID string, qty int) error {
+// SetCartItemQty sets an absolute quantity on one of the user's own cart
+// lines; qty<=0 deletes the line.
+func (r *StorefrontRepository) SetCartItemQty(ctx context.Context, userID, itemID string, qty int) error {
 	if qty <= 0 {
-		return r.DeleteCartItem(ctx, itemID)
+		return r.DeleteCartItem(ctx, userID, itemID)
 	}
-	_, err := r.db.Exec(ctx,
-		`UPDATE cart_items SET quantity = $2, last_updated_on = $3 WHERE id = $1`,
-		itemID, qty, time.Now())
-	return err
+	tag, err := r.db.Exec(ctx,
+		`UPDATE cart_items SET quantity = $2, last_updated_on = $3 WHERE id = $1 AND user_id = $4`,
+		itemID, qty, time.Now(), userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrCartItemNotFound
+	}
+	return nil
 }
 
-func (r *StorefrontRepository) DeleteCartItem(ctx context.Context, itemID string) error {
-	_, err := r.db.Exec(ctx, `DELETE FROM cart_items WHERE id = $1`, itemID)
-	return err
+// ErrCartItemNotFound: no such line in the caller's own cart.
+var ErrCartItemNotFound = errors.New("that item isn't in your cart")
+
+// DeleteCartItem removes one of the user's own cart lines.
+func (r *StorefrontRepository) DeleteCartItem(ctx context.Context, userID, itemID string) error {
+	tag, err := r.db.Exec(ctx, `DELETE FROM cart_items WHERE id = $1 AND user_id = $2`, itemID, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrCartItemNotFound
+	}
+	return nil
 }
 
 func (r *StorefrontRepository) ClearCart(ctx context.Context, userID, cartType string) error {
@@ -609,7 +634,21 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 	//
 	// Only the tip is taken from the client: it is the customer's own choice,
 	// and it is excluded from VAT below.
+	// A store Trdin suspended or stopped taking orders from can't be ordered
+	// from, whatever the customer's app still shows.
+	for _, id := range cartVendorIDs {
+		ok, err := SellerTakingOrders(ctx, tx, id)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, ErrStoreNotAvailable
+		}
+	}
 	tip := toFloat(meta["tip"])
+	if tip < 0 || tip > MaxTip || math.IsNaN(tip) {
+		return nil, ErrBadTip
+	}
 	regionCode, _ := meta["region_code"].(string)
 	billingCfg, err := r.billing.GetBillingConfig(ctx, regionCode)
 	if err != nil {
@@ -635,17 +674,23 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 	subtotal = quote.Subtotal
 
 	orderID := GetIdToRecord("ORDR")
-	restaurantID, _ := meta["restaurant_id"].(string)
-	// Fall back to the vendor derived from the cart's own products when the
-	// client didn't name one — which is always, for grocery.
-	if restaurantID == "" {
-		restaurantID = cartRestaurantID
-	}
+	// The restaurant is the one the cart's own products belong to. A
+	// client-sent restaurant_id used to override it, filing the order (and
+	// the right to run it) under a store that sells none of it.
+	restaurantID := cartRestaurantID
 	now := time.Now()
 	// Server-generated OTPs so they are stable and authoritative. delivery_otp
 	// is the customer→partner handoff; pickup_otp is the restaurant→partner one.
-	deliveryOTP := fmt.Sprintf("%04d", now.UnixNano()%10000)
-	pickupOTP := fmt.Sprintf("%04d", (now.UnixNano()/7)%10000)
+	// Each is drawn on its own from crypto/rand: both used to come from the
+	// same clock reading, so knowing one narrowed the other to 7 guesses.
+	deliveryOTP, err := randomCode()
+	if err != nil {
+		return nil, err
+	}
+	pickupOTP, err := randomCode()
+	if err != nil {
+		return nil, err
+	}
 
 	// Name the order from the server's own records: the restaurant, or the
 	// grocery store for a grocery-only order. The client's name was often
@@ -758,7 +803,7 @@ const orderSelectColumns = `
 		       total_amount::float8 AS total_amount, subtotal::float8 AS subtotal,
 		       delivery_fee::float8 AS delivery_fee, tax_amount::float8 AS tax_amount,
 		       tip::float8 AS tip, order_date, cart_type, items, customer_name,
-		       delivery_address, payment_method, image_path, delivery_otp,
+		       delivery_address, payment_method, image_path, pickup_otp,
 		       prep_minutes, accepted_at`
 
 // GetVendorOrders lists orders belonging to one vendor. scope is the caller's
@@ -899,23 +944,6 @@ func (r *StorefrontRepository) GetAllOrders(ctx context.Context, status, outletI
 	return collectMaps(rows)
 }
 
-// riderStatuses are the steps a delivery rider may set on an order they
-// carry. "ready" is re-sent unchanged when the rider reaches the restaurant.
-var riderStatuses = map[string]bool{"ready": true, "picked_up": true, "in_transit": true, "out_for_delivery": true, "delivered": true}
-
-// OrderStatusAllowed decides who may set an order's status: the restaurant
-// or store that sells it (any status), its rider (delivery steps only), or an
-// admin. Both status routes used to accept any signed-in account.
-func OrderStatusAllowed(seller, rider bool, userType, status string) bool {
-	switch {
-	case userType == "admin", seller:
-		return true
-	case rider:
-		return riderStatuses[status]
-	}
-	return false
-}
-
 // OrderActor reports whether the order exists, whether userID owns the
 // restaurant (restaurants.created_by) or grocery store
 // (grocery_profiles.user_id) it was placed with, and whether userID is the
@@ -932,11 +960,13 @@ func (r *OrderRepository) OrderActor(ctx context.Context, orderID, userID string
 func orderActor(ctx context.Context, db *pgxpool.Pool, orderID, userID string) (found, seller, rider bool, err error) {
 	err = db.QueryRow(ctx, `
 		SELECT trim(coalesce(rs.created_by, '')) = trim($2) OR trim(coalesce(g.user_id, '')) = trim($2),
-		       EXISTS (SELECT 1 FROM delivery_profiles dp
-		               WHERE trim(dp.user_id) = trim($2)
-		                 AND (trim(dp.id) = trim(coalesce(o.delivery_person_id, ''))
-		                      OR EXISTS (SELECT 1 FROM delivery_tasks t
-		                                 WHERE t.order_id = o.id AND trim(t.delivery_person_id) = trim(dp.id))))
+		       -- orders.delivery_person_id is the rider's users.id; a delivery
+		       -- task names the rider's delivery profile. A task closed when
+		       -- the order was taken off the rider no longer counts.
+		       trim(coalesce(o.delivery_person_id, '')) = trim($2)
+		       OR EXISTS (SELECT 1 FROM delivery_profiles dp JOIN delivery_tasks t ON trim(t.delivery_person_id) = trim(dp.id)
+		                  WHERE trim(dp.user_id) = trim($2) AND t.order_id = o.id AND t.status <> 'cancelled'
+		                    AND (o.delivery_person_id IS NULL OR trim(o.delivery_person_id) IN (trim(dp.user_id), trim(dp.id))))
 		FROM orders o
 		LEFT JOIN restaurants rs ON rs.id = o.restaurant_id
 		LEFT JOIN grocery_profiles g ON g.id = o.outlet_id
@@ -1034,22 +1064,23 @@ func (r *StorefrontRepository) AcceptOrder(ctx context.Context, orderID string, 
 	return nil
 }
 
-func (r *StorefrontRepository) UpdateOrderStatus(ctx context.Context, orderID, status string) error {
+// UpdateOrderStatus moves an order to status. With from set, it changes the
+// order only if it is still at from, and answers ErrStatusChanged when
+// someone else moved it first, so two checks can't both pass.
+func (r *StorefrontRepository) UpdateOrderStatus(ctx context.Context, orderID, from, status string) error {
 	now := time.Now()
-	deliveryStatus := deliveryStatusFor(status)
-	if deliveryStatus != "" {
-		_, err := r.db.Exec(ctx,
-			`UPDATE orders SET status = $2, delivery_status = $3, last_updated_on = $4 WHERE id = $1`,
-			orderID, status, deliveryStatus, now)
-		if err != nil {
-			return err
+	tag, err := r.db.Exec(ctx,
+		`UPDATE orders SET status = $2, delivery_status = COALESCE(NULLIF($3, ''), delivery_status), last_updated_on = $4
+		 WHERE id = $1 AND ($5 = '' OR lower(coalesce(status, '')) = $5)`,
+		orderID, status, deliveryStatusFor(status), now, strings.ToLower(from))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		if from != "" {
+			return ErrStatusChanged
 		}
-	} else {
-		if _, err := r.db.Exec(ctx,
-			`UPDATE orders SET status = $2, last_updated_on = $3 WHERE id = $1`,
-			orderID, status, now); err != nil {
-			return err
-		}
+		return ErrOrderNotFound
 	}
 
 	// Advance the delivery task + log a trace event for delivery milestones.
@@ -1102,7 +1133,41 @@ func (r *StorefrontRepository) GetOrder(ctx context.Context, orderID string) (ma
 
 // ─── Complaints (customer) ────────────────────────────────────────────────────
 
+// ErrBadRefundAmount: a refund must be more than 0 and at most what the
+// order cost.
+var ErrBadRefundAmount = errors.New("the refund must be more than 0 and no more than the order total")
+
+// customerOrderTotal is what the user's own order cost; ErrNotYourOrder when
+// the order is someone else's or doesn't exist.
+func (r *StorefrontRepository) customerOrderTotal(ctx context.Context, userID, orderID string) (float64, error) {
+	var total float64
+	err := r.db.QueryRow(ctx, `SELECT total_amount::float8 FROM orders WHERE id = $1 AND user_id = $2`,
+		orderID, userID).Scan(&total)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrNotYourOrder
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read order %s: %w", orderID, err)
+	}
+	return total, nil
+}
+
+// CreateComplaint files the customer's complaint, about one of their own
+// orders when it names one; the refund asked for is at most the order total.
 func (r *StorefrontRepository) CreateComplaint(ctx context.Context, userID string, body map[string]any) (map[string]any, error) {
+	orderID := strings.TrimSpace(strVal(body["order_id"]))
+	asked := requestedRefund(body["requested_refund"])
+	if orderID != "" {
+		total, err := r.customerOrderTotal(ctx, userID, orderID)
+		if err != nil {
+			return nil, err
+		}
+		if asked != nil && *asked > total {
+			return nil, ErrBadRefundAmount
+		}
+	} else if asked != nil {
+		return nil, ErrBadRefundAmount
+	}
 	id := GetIdToRecord("CMP")
 	now := time.Now()
 	// Resolve order_id via a subquery so a stale/unknown reference collapses to
@@ -1112,10 +1177,10 @@ func (r *StorefrontRepository) CreateComplaint(ctx context.Context, userID strin
 		                        status, priority, created_on, last_updated_on,
 		                        requested_refund, photo_urls)
 		VALUES ($1,(SELECT id FROM orders WHERE id=$2),$3,$4,$5,'open',$6,$7,$7,$8,$9::jsonb)`,
-		id, nullIfEmpty(strVal(body["order_id"])), userID,
+		id, nullIfEmpty(orderID), userID,
 		strVal(body["complaint_type"]), strVal(body["description"]),
 		defaultStr(strVal(body["priority"]), "medium"), now,
-		requestedRefund(body["requested_refund"]), complaintPhotos(body["photo_urls"]))
+		asked, complaintPhotos(body["photo_urls"]))
 	if err != nil {
 		return nil, err
 	}
@@ -1157,20 +1222,46 @@ func (r *StorefrontRepository) GetComplaints(ctx context.Context, userID string)
 
 // ─── Refunds (customer) ───────────────────────────────────────────────────────
 
+// CreateRefund records the customer's request for money back on one of
+// their own orders (and its payment, when named), for at most the order
+// total. Trdin decides it; nothing is paid here.
 func (r *StorefrontRepository) CreateRefund(ctx context.Context, userID string, body map[string]any) (map[string]any, error) {
-	id := GetIdToRecord("RFND")
-	now := time.Now()
-	_, err := r.db.Exec(ctx, `
-		INSERT INTO refunds (id, payment_id, user_id, amount, reason, status,
-		                     refund_date, created_on, last_updated_on, created_by, order_id)
-		VALUES ($1,$2,$3,$4,$5,'requested',$6,$6,$6,$3,$7)`,
-		id, nullIfEmpty(strVal(body["payment_id"])), userID,
-		toFloat(body["amount"]), strVal(body["reason"]), now,
-		nullIfEmpty(strVal(body["order_id"])))
+	orderID := strings.TrimSpace(strVal(body["order_id"]))
+	paymentID := strings.TrimSpace(strVal(body["payment_id"]))
+	if orderID == "" {
+		return nil, ErrNotYourOrder
+	}
+	total, err := r.customerOrderTotal(ctx, userID, orderID)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"id": id, "status": "requested", "order_id": strVal(body["order_id"])}, nil
+	amount := toFloat(body["amount"])
+	if !(amount > 0) || amount > total {
+		return nil, ErrBadRefundAmount
+	}
+	if paymentID != "" {
+		var ok bool
+		if err := r.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM payments WHERE id = $1 AND order_id = $2)`,
+			paymentID, orderID).Scan(&ok); err != nil {
+			return nil, fmt.Errorf("check payment %s: %w", paymentID, err)
+		}
+		if !ok {
+			return nil, ErrNotYourOrder
+		}
+	}
+	id := GetIdToRecord("RFND")
+	now := time.Now()
+	_, err = r.db.Exec(ctx, `
+		INSERT INTO refunds (id, payment_id, user_id, amount, reason, status,
+		                     refund_date, created_on, last_updated_on, created_by, order_id)
+		VALUES ($1,$2,$3,$4,$5,'requested',$6,$6,$6,$3,$7)`,
+		id, nullIfEmpty(paymentID), userID,
+		amount, strVal(body["reason"]), now,
+		orderID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"id": id, "status": "requested", "order_id": orderID}, nil
 }
 
 func (r *StorefrontRepository) GetRefunds(ctx context.Context, userID string) ([]map[string]any, error) {

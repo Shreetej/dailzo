@@ -222,6 +222,9 @@ type TripsPayoutSummary struct {
 	PayoutSummary
 	TripsAmount float64 `json:"trips_amount"`
 	Rewards     float64 `json:"rewards"`
+	// Refunds charged to the fleet (complaints and cancelled orders); only
+	// set for a fleet.
+	Refunds float64 `json:"refunds"`
 }
 
 // PayoutSummary computes the seller's payout: their own items in delivered
@@ -244,38 +247,37 @@ func (r *AnalyticsRepository) PayoutSummary(ctx context.Context, role, sellerID 
 	}
 	net := gross * (1 - pct)
 
-	// Complaint refunds the seller gave come out of their payout.
+	// Refunds charged to the seller come out of their payout: complaint
+	// refunds and refunds for orders Trdin cancelled. Trdin may also hold
+	// the payout of any of the seller's stores.
 	var refunds float64
-	if err := r.db.QueryRow(ctx, `SELECT coalesce(sum(c.refund_amount),0)::float8 FROM complaints c
-		WHERE c.refund_paid_by IN ('restaurant','grocery') AND c.refund_payer_id IN (
+	var held bool
+	if err := r.db.QueryRow(ctx, `WITH mine AS (
 		  SELECT id FROM restaurants WHERE trim(created_by) = trim($1)
-		  UNION SELECT id FROM grocery_profiles WHERE trim(user_id) = trim($1))`, sellerID).Scan(&refunds); err != nil {
+		  UNION SELECT id FROM grocery_profiles WHERE trim(user_id) = trim($1))
+		SELECT (SELECT coalesce(sum(c.refund_amount),0) FROM complaints c
+		    WHERE c.refund_paid_by IN ('restaurant','grocery') AND c.refund_payer_id IN (SELECT id FROM mine))::float8
+		  + (SELECT coalesce(sum(o.refund_amount),0) FROM orders o
+		    WHERE o.refund_paid_by IN ('restaurant','grocery') AND o.refund_payer_id IN (SELECT id FROM mine))::float8,
+		  EXISTS (SELECT 1 FROM partner_actions a WHERE a.partner_type IN ('restaurant','grocery')
+		    AND a.partner_id IN (SELECT id FROM mine) AND a.action = 'hold_payouts' AND `+liveActionSQL+`)`,
+		sellerID).Scan(&refunds, &held); err != nil {
 		return PayoutSummary{}, fmt.Errorf("payout refunds: %w", err)
 	}
 	net -= refunds
 
 	// Payout date follows the reconciliation cadence. Prefer the config's
 	// precomputed next_run_on; fall back to a cadence-based estimate.
-	var cadence string
-	var nextRun *time.Time
-	_ = r.db.QueryRow(ctx,
-		`SELECT cadence, next_run_on FROM reconciliation_config LIMIT 1`).
-		Scan(&cadence, &nextRun)
-
-	var date time.Time
-	switch {
-	case nextRun != nil:
-		date = *nextRun
-	case cadence == "weekly":
-		date = time.Now().AddDate(0, 0, 7)
-	case cadence == "monthly":
-		date = time.Now().AddDate(0, 1, 0)
-	default:
-		date = time.Now().AddDate(0, 0, 1)
+	date, err := nextPayoutDate(ctx, r.db)
+	if err != nil {
+		return PayoutSummary{}, err
 	}
 
 	status := "pending"
-	if net > 0 {
+	switch {
+	case held:
+		status = "on_hold"
+	case net > 0:
 		status = "scheduled"
 	}
 	return PayoutSummary{
@@ -317,17 +319,42 @@ func (r *AnalyticsRepository) SetStoreStatus(ctx context.Context, userID string,
 
 // LogSearch records one customer search query and how many catalog items it
 // matched. Zero/low result_count is what surfaces as unmet demand for vendors.
-func (r *AnalyticsRepository) LogSearch(ctx context.Context, userID, query, city, kind string, resultCount int) error {
-	query = strings.TrimSpace(query)
+// ErrBadSearchLog is a search log that can't be a real search.
+var ErrBadSearchLog = errors.New("not a search")
+
+// searchLogGap is how long the same person's same search counts once.
+const searchLogGap = 10 * time.Minute
+
+// LogSearch records one customer search. searcher is who made it (their
+// account, else a hash of where it came from); the same searcher's same
+// words within searchLogGap are recorded once, so a repeated search (or a
+// script) can't inflate what partners see. Only food and grocery searches
+// are tagged with a kind; anything else is left untagged.
+func (r *AnalyticsRepository) LogSearch(ctx context.Context, userID, searcher, query, city, kind string, resultCount int) error {
+	query = strings.Join(strings.Fields(query), " ")
+	city = strings.TrimSpace(city)
 	if query == "" {
 		return nil
 	}
+	if len([]rune(query)) > 100 || len([]rune(city)) > 100 || resultCount < 0 || resultCount > 100000 || searcher == "" {
+		return ErrBadSearchLog
+	}
+	if kind != "food" && kind != "grocery" {
+		kind = ""
+	}
 	id := "SRCH" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	_, err := r.db.Exec(ctx,
-		`INSERT INTO search_logs (id, user_id, query, city, result_count, kind)
-		 VALUES ($1, $2, $3, $4, $5, $6)`,
-		id, nullIfEmptyStr(userID), query, nullIfEmptyStr(city), resultCount, nullIfEmptyStr(kind))
-	return err
+		`INSERT INTO search_logs (id, user_id, searcher, query, city, result_count, kind)
+		 SELECT $1, $2, $3::varchar, $4::text, $5, $6, $7
+		 WHERE NOT EXISTS (SELECT 1 FROM search_logs
+		   WHERE searcher = $3::varchar AND lower(query) = lower($4::text)
+		     AND created_on > localtimestamp - make_interval(secs => $8))`,
+		id, nullIfEmptyStr(userID), searcher, query, nullIfEmptyStr(city), resultCount, nullIfEmptyStr(kind),
+		searchLogGap.Seconds())
+	if err != nil {
+		return fmt.Errorf("log search: %w", err)
+	}
+	return nil
 }
 
 func nullIfEmptyStr(s string) any {
@@ -366,8 +393,6 @@ LIMIT 10`
 		if err := rows.Scan(&u.Query, &u.SearchCount, &u.City, &u.LastSeenAt); err != nil {
 			return nil, err
 		}
-		// A rough uplift proxy: more repeated misses ⇒ more potential revenue.
-		u.PotentialUplift = float64(u.SearchCount) * 25.0
 		out = append(out, u)
 	}
 	return out, rows.Err()
@@ -375,11 +400,10 @@ LIMIT 10`
 
 // UnmetDemand is one search query that repeatedly returned no results.
 type UnmetDemand struct {
-	Query           string  `json:"query"`
-	SearchCount     int     `json:"search_count"`
-	City            string  `json:"city"`
-	LastSeenAt      string  `json:"last_seen_at"`
-	PotentialUplift float64 `json:"potential_uplift"`
+	Query       string `json:"query"`
+	SearchCount int    `json:"search_count"`
+	City        string `json:"city"`
+	LastSeenAt  string `json:"last_seen_at"`
 }
 
 // UnmetDemandAdmin is the platform-wide view of UnmetDemand: unlike the
@@ -409,22 +433,9 @@ LIMIT 20`
 		if err := rows.Scan(&u.Query, &u.SearchCount, &u.City, &u.LastSeenAt); err != nil {
 			return nil, err
 		}
-		u.PotentialUplift = float64(u.SearchCount) * 25.0
 		out = append(out, u)
 	}
 	return out, rows.Err()
-}
-
-// NotifyUnmetDemand records that an admin flagged a query's unmet demand for
-// partner follow-up. There's no push/SMS delivery infrastructure in this
-// codebase yet, so this persists a real, auditable action rather than the
-// button being a no-op.
-func (r *AnalyticsRepository) NotifyUnmetDemand(ctx context.Context, query, adminID string) error {
-	id := GetIdToRecord("UDN")
-	_, err := r.db.Exec(ctx,
-		`INSERT INTO unmet_demand_notifications (id, query, notified_by) VALUES ($1, $2, $3)`,
-		id, query, adminID)
-	return err
 }
 
 // LowSellers returns products of a kind that have sold at least once but are

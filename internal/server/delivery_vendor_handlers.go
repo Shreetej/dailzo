@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"dailzo/models"
+	"dailzo/pkg/market"
 	"dailzo/pkg/response"
 
 	"github.com/gofiber/fiber/v2"
@@ -53,18 +54,19 @@ func (s *Server) GetDeliveryVendorRiders(c *fiber.Ctx) error {
 const kycURLTTL = 15 * time.Minute
 
 // attachKYCDocumentURLs fills KYCDocumentURLs with signed URLs for the
-// rider's stored documents. Best-effort: a document that can't be signed is
-// left out (and logged) rather than failing the whole rider list.
+// rider's stored documents, named in the caller's language. Best-effort: a
+// document that can't be signed is left out (and logged) rather than
+// failing the whole rider list.
 func (s *Server) attachKYCDocumentURLs(c *fiber.Ctx, p *models.DeliveryProfile) {
 	if s.store == nil || p.KYCDocuments == nil {
 		return
 	}
-	var docs map[string]string
-	if err := json.Unmarshal([]byte(*p.KYCDocuments), &docs); err != nil || len(docs) == 0 {
+	files := kycFiles(*p.KYCDocuments, lang(c))
+	if len(files) == 0 {
 		return
 	}
-	p.KYCDocumentURLs = make(map[string]string, len(docs))
-	for name, key := range docs {
+	p.KYCDocumentURLs = make(map[string]string, len(files))
+	for name, key := range files {
 		url, err := s.store.PresignedURL(c.Context(), key, kycURLTTL)
 		if err != nil {
 			log.Printf("kyc documents for rider %s: %v", p.ID, err)
@@ -72,6 +74,39 @@ func (s *Server) attachKYCDocumentURLs(c *fiber.Ctx, p *models.DeliveryProfile) 
 		}
 		p.KYCDocumentURLs[name] = url
 	}
+}
+
+// kycFiles reads a rider's kyc_documents as document name → stored file.
+// Riders who joined through the joining steps keep {code: {file, name,
+// number, expiry}}, named here as the country names it to reviewers; older
+// riders keep {name: file}.
+func kycFiles(raw, lang string) map[string]string {
+	var docs map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &docs); err != nil {
+		log.Printf("kyc documents: %v", err)
+		return nil
+	}
+	out := make(map[string]string, len(docs))
+	for name, v := range docs {
+		var key string
+		if err := json.Unmarshal(v, &key); err == nil {
+			if key != "" {
+				out[name] = key
+			}
+			continue
+		}
+		var d struct {
+			File string `json:"file"`
+		}
+		if err := json.Unmarshal(v, &d); err != nil || d.File == "" {
+			continue
+		}
+		if title, ok := market.Live().SeenTitle(name, lang); ok {
+			name = title
+		}
+		out[name] = d.File
+	}
+	return out
 }
 
 // PostDeliveryVendorRidersApprove handles POST /delivery-vendor/riders/:id/approve
@@ -132,41 +167,6 @@ func (s *Server) GetDeliveryVendorRidersSuspended(c *fiber.Ctx) error {
 	}
 
 	return response.Success(c, riders)
-}
-
-// PostDeliveryVendorRidersSuspend handles POST /delivery-vendor/riders/:id/suspend
-func (s *Server) PostDeliveryVendorRidersSuspend(c *fiber.Ctx) error {
-	userID := getUserIDFromContext(c)
-	if userID == "" {
-		return response.Unauthorized(c, "")
-	}
-	riderID := c.Params("id")
-
-	var body struct {
-		Reason string `json:"reason"`
-	}
-	_ = c.BodyParser(&body)
-
-	if err := s.deliveryVendorRepo.SuspendRider(c.Context(), userID, riderID, body.Reason); err != nil {
-		return response.BadRequest(c, err.Error())
-	}
-
-	return response.Success(c, fiber.Map{"message": "Rider suspended"})
-}
-
-// PostDeliveryVendorRidersReinstate handles POST /delivery-vendor/riders/:id/reinstate
-func (s *Server) PostDeliveryVendorRidersReinstate(c *fiber.Ctx) error {
-	userID := getUserIDFromContext(c)
-	if userID == "" {
-		return response.Unauthorized(c, "")
-	}
-	riderID := c.Params("id")
-
-	if err := s.deliveryVendorRepo.ReinstateRider(c.Context(), userID, riderID); err != nil {
-		return response.BadRequest(c, err.Error())
-	}
-
-	return response.Success(c, fiber.Map{"message": "Rider reinstated"})
 }
 
 // GetDeliveryVendorComplaints handles GET /delivery-vendor/complaints — every

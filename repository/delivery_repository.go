@@ -21,6 +21,9 @@ type DeliveryRepository struct {
 }
 
 // NewDeliveryRepository creates a new delivery repository
+// DB is the pool, for checks shared with other repositories.
+func (r *DeliveryRepository) DB() *pgxpool.Pool { return r.db }
+
 func NewDeliveryRepository(db *pgxpool.Pool) *DeliveryRepository {
 	return &DeliveryRepository{db: db}
 }
@@ -173,13 +176,16 @@ func (r *DeliveryRepository) GetActiveTask(ctx context.Context, userID string) (
 	// id scheme.
 	var orderID, status, restaurantName, deliveryAddr string
 	var assignedAt time.Time
+	var cashDue float64
 	err = r.db.QueryRow(ctx, `
 		SELECT id, status, COALESCE(restaurant_name,''), COALESCE(delivery_address,''),
-		       COALESCE(last_updated_on, order_date, NOW())
+		       COALESCE(last_updated_on, order_date, NOW()),
+		       COALESCE((SELECT sum(p.amount) FROM payments p WHERE p.order_id = orders.id
+		                 AND p.is_cod AND p.status = 'cod_pending'), 0)::float8
 		FROM orders
 		WHERE delivery_person_id = $1 AND status NOT IN ('delivered','cancelled')
 		ORDER BY last_updated_on DESC NULLS LAST
-		LIMIT 1`, userID).Scan(&orderID, &status, &restaurantName, &deliveryAddr, &assignedAt)
+		LIMIT 1`, userID).Scan(&orderID, &status, &restaurantName, &deliveryAddr, &assignedAt, &cashDue)
 	if err == pgx.ErrNoRows {
 		return nil, nil // No active task
 	}
@@ -194,6 +200,7 @@ func (r *DeliveryRepository) GetActiveTask(ctx context.Context, userID string) (
 		PickupPoint:      restaurantName,
 		DropPoint:        deliveryAddr,
 		AssignedAt:       assignedAt,
+		CashDue:          cashDue,
 	}, nil
 }
 
@@ -203,15 +210,26 @@ func (r *DeliveryRepository) GetActiveTask(ctx context.Context, userID string) (
 // self-assigned through assign-delivery; this is scoped to exactly the set of
 // orders that actually need a partner. Mirrors GetActiveTask's design: orders
 // is the authoritative source, not the largely-unpopulated delivery_tasks table.
-// Requests the rider already skipped are left out for them.
+// Requests the rider already skipped are left out for them. Each carries
+// what the trip pays, the pickup and drop points where they are known (the
+// restaurant outlet's pin; the customer's pin given at checkout) and the
+// distance between them.
 func (r *DeliveryRepository) GetAvailableOrders(ctx context.Context, riderUserID string) ([]models.DeliveryTask, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT o.id, COALESCE(o.restaurant_name,''), COALESCE(o.delivery_address,''), o.order_date
+		SELECT o.id, COALESCE(o.restaurant_name,''), COALESCE(o.delivery_address,''), o.order_date,
+		       p.lat, p.lng, o.drop_lat, o.drop_lng
 		FROM orders o
+		LEFT JOIN LATERAL (
+		  SELECT CASE WHEN v.address->>'latitude' ~ '^\s*-?[0-9]+(\.[0-9]+)?\s*$' THEN (v.address->>'latitude')::float8 END AS lat,
+		         CASE WHEN v.address->>'longitude' ~ '^\s*-?[0-9]+(\.[0-9]+)?\s*$' THEN (v.address->>'longitude')::float8 END AS lng
+		  FROM vendor_outlets v
+		  WHERE v.id = o.outlet_id OR v.restaurant_id = o.restaurant_id
+		  ORDER BY (v.id = o.outlet_id) DESC, v.is_active DESC, v.created_on
+		  LIMIT 1) p ON true
 		WHERE o.status = 'ready' AND o.delivery_person_id IS NULL
 		  AND NOT EXISTS (SELECT 1 FROM rider_request_log l
 		                  WHERE l.order_id = o.id AND l.rider_id = $1 AND l.action = 'skipped')
-		ORDER BY o.order_date ASC
+		ORDER BY o.reoffered_on DESC NULLS LAST, o.order_date ASC
 		LIMIT 50`, riderUserID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query available orders: %w", err)
@@ -222,17 +240,33 @@ func (r *DeliveryRepository) GetAvailableOrders(ctx context.Context, riderUserID
 	for rows.Next() {
 		var orderID, pickup, drop string
 		var orderDate time.Time
-		if err := rows.Scan(&orderID, &pickup, &drop, &orderDate); err != nil {
+		var pLat, pLng, dLat, dLng *float64
+		if err := rows.Scan(&orderID, &pickup, &drop, &orderDate, &pLat, &pLng, &dLat, &dLng); err != nil {
 			return nil, fmt.Errorf("failed to scan available order: %w", err)
 		}
-		tasks = append(tasks, models.DeliveryTask{
+		task := models.DeliveryTask{
 			OrderID:     orderID,
 			Status:      "available",
 			ETAMins:     25,
 			PickupPoint: pickup,
 			DropPoint:   drop,
 			AssignedAt:  orderDate,
-		})
+			Pay:         deliveryFeePerTrip,
+		}
+		if pLat != nil && pLng != nil {
+			if la, ln, ok := mapPoint(*pLat, *pLng); ok {
+				task.PickupLat, task.PickupLng = &la, &ln
+			}
+		}
+		if dLat != nil && dLng != nil {
+			if la, ln, ok := mapPoint(*dLat, *dLng); ok {
+				task.DropoffLat, task.DropoffLng = &la, &ln
+			}
+		}
+		if task.PickupLat != nil && task.DropoffLat != nil {
+			task.DistanceKm = distanceKm(*task.PickupLat, *task.PickupLng, *task.DropoffLat, *task.DropoffLng)
+		}
+		tasks = append(tasks, task)
 	}
 	return tasks, nil
 }
@@ -278,7 +312,8 @@ func (r *DeliveryRepository) LogRequest(ctx context.Context, riderUserID, orderI
 // GetTraceEvents gets delivery trace events for an order
 func (r *DeliveryRepository) GetTraceEvents(ctx context.Context, orderID string) ([]models.DeliveryTraceEvent, error) {
 	query := `
-		SELECT id, order_id, delivery_task_id, status, timestamp, actor_type, lat, lng, notes
+		SELECT id, order_id, coalesce(delivery_task_id, ''), coalesce(status, ''), timestamp,
+		       coalesce(actor_type, ''), lat::float8, lng::float8, coalesce(notes, '')
 		FROM delivery_trace_events
 		WHERE order_id = $1
 		ORDER BY timestamp ASC`
@@ -300,6 +335,9 @@ func (r *DeliveryRepository) GetTraceEvents(ctx context.Context, orderID string)
 			return nil, fmt.Errorf("failed to scan trace event: %w", err)
 		}
 		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read trace events: %w", err)
 	}
 
 	return events, nil
@@ -389,14 +427,17 @@ func (r *DeliveryRepository) GetRecommendations(ctx context.Context, userID stri
 	return recommendations, nil
 }
 
-// AckRecommendation marks a recommendation as acknowledged
-func (r *DeliveryRepository) AckRecommendation(ctx context.Context, id string) error {
+// AckRecommendation marks one of the rider's own recommendations as
+// acknowledged.
+func (r *DeliveryRepository) AckRecommendation(ctx context.Context, userID, id string) error {
 	query := `
 		UPDATE delivery_recommendations
 		SET acknowledged = true, acknowledged_at = $1
-		WHERE id = $2`
+		WHERE id = $2
+		  AND (delivery_person_id = $3
+		       OR delivery_person_id IN (SELECT id FROM delivery_profiles WHERE user_id = $3))`
 
-	_, err := r.db.Exec(ctx, query, time.Now(), id)
+	_, err := r.db.Exec(ctx, query, time.Now(), id, userID)
 	if err != nil {
 		return fmt.Errorf("failed to acknowledge recommendation: %w", err)
 	}
@@ -491,11 +532,21 @@ func (r *DeliveryRepository) GetShifts(ctx context.Context) ([]models.DeliverySh
 	return shifts, nil
 }
 
-// UpdateLocation updates the delivery partner's current location
+// UpdateLocation updates the delivery partner's current location. A real
+// move (more than 50 m from the last fix, or the first fix) stamps
+// last_moved_on, so Trdin can see a rider who holds an order without moving;
+// GPS jitter while standing still doesn't count.
 func (r *DeliveryRepository) UpdateLocation(ctx context.Context, userID string, lat, lng float64) error {
 	query := `
 		UPDATE delivery_profiles
-		SET current_lat = $1, current_lng = $2, last_location_update = $3
+		SET current_lat = $1::float8, current_lng = $2::float8, last_location_update = $3,
+		    last_moved_on = CASE
+		      WHEN current_lat IS NULL OR current_lng IS NULL OR last_moved_on IS NULL
+		        OR 2 * 6371000 * asin(least(1, sqrt(
+		             power(sin(radians($1::float8 - current_lat::float8) / 2), 2)
+		             + cos(radians(current_lat::float8)) * cos(radians($1::float8))
+		               * power(sin(radians($2::float8 - current_lng::float8) / 2), 2)))) > 50
+		      THEN localtimestamp ELSE last_moved_on END
 		WHERE user_id = $4`
 
 	_, err := r.db.Exec(ctx, query, lat, lng, time.Now(), userID)
