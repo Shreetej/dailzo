@@ -179,7 +179,7 @@ func (c *StorefrontController) ClearCart(ctx *fiber.Ctx) error {
 
 // ─── Orders (JWT) ────────────────────────────────────────────────────────────
 
-// POST /orders  { cart_type, delivery_address, customer_name, payment_method, tip, delivery_fee, tax_amount, restaurant_id }
+// POST /orders  { cart_type, delivery_address, delivery_lat, delivery_lng, customer_name, payment_method, tip, restaurant_id }
 func (c *StorefrontController) CreateOrder(ctx *fiber.Ctx) error {
 	uid := userID(ctx)
 	if uid == "" {

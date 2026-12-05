@@ -667,18 +667,25 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 	etaMinutes := parseDeliveryMinutes(restaurantDeliveryTime)
 	estimatedDeliveryTime := now.Add(time.Duration(etaMinutes) * time.Minute)
 
+	// The address's map pin, when the app sends one, so riders see how far
+	// the drop is.
+	var dropLat, dropLng *float64
+	if la, ln, ok := mapPoint(meta["delivery_lat"], meta["delivery_lng"]); ok {
+		dropLat, dropLng = &la, &ln
+	}
+
 	_, err = tx.Exec(ctx, `
 		INSERT INTO orders (id, user_id, restaurant_id, outlet_id, status, delivery_status, total_amount,
 		                    order_date, cart_type, items, customer_name, restaurant_name,
 		                    delivery_address, payment_method, tip, subtotal, delivery_fee,
 		                    tax_amount, image_path, delivery_otp, pickup_otp, estimated_delivery_time,
-		                    discount_amount, coupon_code, created_on, last_updated_on)
-		VALUES ($1,$2,$3,$20,'pending',$23,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$21,$22,$5,$5)`,
+		                    discount_amount, coupon_code, created_on, last_updated_on, drop_lat, drop_lng)
+		VALUES ($1,$2,$3,$20,'pending',$23,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$21,$22,$5,$5,$24,$25)`,
 		orderID, userID, nullIfEmpty(restaurantID), total, now, cartType, string(itemsJSON),
 		strVal(meta["customer_name"]), restaurantName, strVal(meta["delivery_address"]),
 		strVal(meta["payment_method"]), tip, subtotal, deliveryFee, tax, firstImage, deliveryOTP, pickupOTP,
 		estimatedDeliveryTime, nullIfEmpty(cartOutletID), quote.Discount, nullIfEmpty(coupon.Code),
-		initialDeliveryStatus)
+		initialDeliveryStatus, dropLat, dropLng)
 	if err != nil {
 		return nil, err
 	}

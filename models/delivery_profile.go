@@ -81,7 +81,8 @@ type DeliveryTask struct {
 	ETAMins          int        `json:"eta_mins"`
 	PickupPoint      string     `json:"pickup_point"`
 	DropPoint        string     `json:"drop_point"`
-	DistanceKm       float64    `json:"distance_km,omitempty"`
+	DistanceKm       float64    `json:"distance_km,omitempty"` // pickup to drop, straight line
+	Pay              float64    `json:"pay,omitempty"`         // what the rider earns for the trip
 	AssignedAt       time.Time  `json:"assigned_at"`
 	AcceptedAt       *time.Time `json:"accepted_at,omitempty"`
 	PickedUpAt       *time.Time `json:"picked_up_at,omitempty"`
