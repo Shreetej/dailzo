@@ -209,7 +209,14 @@ func (s *Server) PostDeliveryAvailableClaim(c *fiber.Ctx) error {
 	}
 
 	claimed, err := s.deliveryRepo.ClaimOrder(c.Context(), orderId, userID)
-	if err != nil {
+	switch {
+	case errors.Is(err, repository.ErrRiderOffline):
+		return response.Error(c, fiber.StatusConflict, "RIDER_OFFLINE", err.Error())
+	case errors.Is(err, repository.ErrNotOnShift):
+		return response.Error(c, fiber.StatusConflict, "NOT_ON_SHIFT", err.Error())
+	case errors.Is(err, repository.ErrRiderFull):
+		return response.Error(c, fiber.StatusConflict, "RIDER_FULL", err.Error())
+	case err != nil:
 		return response.InternalError(c, "Failed to claim order")
 	}
 	if !claimed {
@@ -460,4 +467,38 @@ func (s *Server) GetDeliveryDocuments(c *fiber.Ctx) error {
 	}
 
 	return response.Success(c, documents)
+}
+
+// GetDeliveryLimits handles GET /delivery/limits: whether the rider can take
+// another order (online, on shift when their fleet needs it, carrying fewer
+// than the most allowed).
+func (s *Server) GetDeliveryLimits(c *fiber.Ctx) error {
+	userID := getUserIDFromContext(c)
+	if userID == "" {
+		return response.Unauthorized(c, "")
+	}
+	l, err := s.deliveryRepo.Limits(c.Context(), userID)
+	if err != nil {
+		return response.InternalError(c, "Failed to read your limits")
+	}
+	return response.Success(c, l)
+}
+
+// PostDeliveryAskHandover handles POST /delivery/ask-handover: the rider asks
+// their fleet to give their open orders to another rider.
+func (s *Server) PostDeliveryAskHandover(c *fiber.Ctx) error {
+	userID := getUserIDFromContext(c)
+	if userID == "" {
+		return response.Unauthorized(c, "")
+	}
+	n, err := s.deliveryRepo.AskHandover(c.Context(), userID)
+	switch {
+	case errors.Is(err, repository.ErrNoFleetToAsk):
+		return response.Error(c, fiber.StatusConflict, "NO_FLEET", err.Error())
+	case errors.Is(err, repository.ErrNothingToHand):
+		return response.Error(c, fiber.StatusConflict, "NOTHING_TO_HAND", err.Error())
+	case err != nil:
+		return response.InternalError(c, "Could not reach your fleet")
+	}
+	return response.Success(c, fiber.Map{"orders": n})
 }

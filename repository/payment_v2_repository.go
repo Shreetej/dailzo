@@ -564,7 +564,9 @@ func collectOnePayment(rows pgx.Rows) (*models.PaymentV2, error) {
 // which rider carries it, and what it costs.
 type PaymentOrder struct {
 	ID, CustomerID, RiderID, Method string
-	Total                           float64
+	// Total is what is left to pay: the order's total less any Trdin credit
+	// it used.
+	Total float64
 }
 
 // IsCash reports whether the customer chose to pay cash on delivery.
@@ -586,7 +588,8 @@ func (o PaymentOrder) CanSee(userID, userType string) bool {
 func (r *PaymentV2Repository) OrderForPayment(ctx context.Context, orderID string) (PaymentOrder, error) {
 	o := PaymentOrder{ID: orderID}
 	err := r.db.QueryRow(ctx, `SELECT coalesce(user_id, ''), coalesce(delivery_person_id, ''),
-		coalesce(payment_method, ''), total_amount::float8 FROM orders WHERE id = $1`, orderID).
+		coalesce(payment_method, ''), greatest(coalesce(total_amount, 0) - coalesce(credit_used, 0), 0)::float8
+		FROM orders WHERE id = $1`, orderID).
 		Scan(&o.CustomerID, &o.RiderID, &o.Method, &o.Total)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return o, ErrOrderNotFound

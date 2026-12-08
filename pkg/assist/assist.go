@@ -38,6 +38,9 @@ type Matcher interface {
 type Thresholds struct {
 	Answer  float64 // at or above: answer with the top topic
 	Suggest float64 // at or above: offer it as a suggestion
+	// Tie is how close a runner-up can be before the bot asks instead of
+	// picking one; 0 means nearTie.
+	Tie float64
 }
 
 type Kind int
@@ -55,8 +58,7 @@ type Decision struct {
 	Suggestions []string // Suggest (and, with weak matches, Fallback)
 }
 
-// nearTie is how close a runner-up can be before the bot asks instead of
-// picking one.
+// nearTie is the default Thresholds.Tie.
 const nearTie = 0.03
 
 // Decide picks the response for ranked scores (best first).
@@ -64,8 +66,12 @@ func Decide(scored []Scored, th Thresholds) Decision {
 	if len(scored) == 0 || scored[0].Score < th.Suggest {
 		return Decision{Kind: Fallback}
 	}
+	tie := th.Tie
+	if tie == 0 {
+		tie = nearTie
+	}
 	top := scored[0]
-	if top.Score >= th.Answer && (len(scored) < 2 || top.Score-scored[1].Score > nearTie) {
+	if top.Score >= th.Answer && (len(scored) < 2 || top.Score-scored[1].Score > tie) {
 		return Decision{Kind: Answer, TopicID: top.TopicID}
 	}
 	var s []string

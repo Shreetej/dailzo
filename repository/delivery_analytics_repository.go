@@ -382,6 +382,16 @@ WHERE dp.user_id = $1)`, partnerID).Scan(&suspended); err != nil {
 			return ErrRiderSuspended
 		}
 	}
+	if !online {
+		var holding int
+		if err := r.db.QueryRow(ctx, `SELECT count(*) FROM orders o WHERE o.delivery_person_id = $1 AND `+openOrderSQL,
+			partnerID).Scan(&holding); err != nil {
+			return fmt.Errorf("check held orders: %w", err)
+		}
+		if holding > 0 {
+			return ErrHoldingOrders
+		}
+	}
 	query := `UPDATE delivery_profiles SET is_online = $2, last_updated_on = CURRENT_TIMESTAMP WHERE user_id = $1`
 	if online {
 		query += ` AND is_active = true`

@@ -301,23 +301,33 @@ type OrderParty struct {
 // customer app sends ("Home"), not a name.
 type OrderControl struct {
 	LiveOrder
-	Now          time.Time    `json:"now"`
-	Store        OrderParty   `json:"store"`
-	Customer     OrderParty   `json:"customer"`
-	Rider        *OrderParty  `json:"rider"`
-	PaidOnline   float64      `json:"paid_online"`
-	PaymentLabel string       `json:"payment_method"`
-	CancelReason string       `json:"cancel_reason,omitempty"`
-	CancelNote   string       `json:"cancel_message,omitempty"`
-	RefundAmount float64      `json:"refund_amount"`
-	RefundPaidBy string       `json:"refund_paid_by,omitempty"`
-	History      []OrderEvent `json:"history"`
+	Now          time.Time       `json:"now"`
+	Store        OrderParty      `json:"store"`
+	Customer     OrderParty      `json:"customer"`
+	Rider        *OrderParty     `json:"rider"`
+	PaidOnline   float64         `json:"paid_online"`
+	PaymentLabel string          `json:"payment_method"`
+	CancelReason string          `json:"cancel_reason,omitempty"`
+	CancelNote   string          `json:"cancel_message,omitempty"`
+	RefundAmount float64         `json:"refund_amount"`
+	RefundPaidBy string          `json:"refund_paid_by,omitempty"`
+	CreditUsed   float64         `json:"credit_used"` // Trdin credit on the order; a cancel gives it back
+	AcceptedAt   *time.Time      `json:"accepted_at"`
+	CancelAsk    *OrderCancelAsk `json:"cancel_ask,omitempty"`
+	History      []OrderEvent    `json:"history"`
 	Can          struct {
 		Assign  bool `json:"assign"`
 		Reoffer bool `json:"reoffer"`
 		Release bool `json:"release"`
 		Cancel  bool `json:"cancel"`
 	} `json:"can"`
+}
+
+// OrderCancelAsk is a customer's request to cancel, made after the store
+// accepted the order.
+type OrderCancelAsk struct {
+	On     time.Time `json:"on"`
+	Reason string    `json:"reason"`
 }
 
 // Order reads one order with who's on it, its history and what Trdin can do.
@@ -340,24 +350,29 @@ func (r *OrderControlRepository) Order(ctx context.Context, id string, now time.
 	}
 	out.LiveOrder = list[0]
 	out.Now = now
-	var acceptedAt, cancelledOn *time.Time
+	var acceptedAt, cancelledOn, askedOn *time.Time
 	var paid float64
+	var askReason string
 	err = r.db.QueryRow(ctx, `SELECT coalesce(o.restaurant_id, o.outlet_id, ''), coalesce(rs.created_by, g.user_id, ''),
   coalesce(o.user_id, ''), coalesce(nullif(trim(concat_ws(' ', u.first_name, u.last_name)), ''), ''),
   coalesce(o.delivery_address, ''), coalesce(o.payment_method, ''), o.accepted_at, coalesce(o.cancel_reason, ''),
   coalesce(o.cancel_message, ''), o.cancelled_on, coalesce(o.refund_amount, 0)::float8, coalesce(o.refund_paid_by, ''),
-  (`+paidOnlineSQL+`)
+  (`+paidOnlineSQL+`), coalesce(o.credit_used, 0)::float8, o.cancel_asked_on, coalesce(o.cancel_ask_reason, '')
 FROM orders o
 LEFT JOIN restaurants rs ON rs.id = o.restaurant_id
 LEFT JOIN grocery_profiles g ON o.restaurant_id IS NULL AND g.id = o.outlet_id
 LEFT JOIN users u ON u.id = o.user_id
 WHERE o.id = $1`, id).Scan(&out.Store.ID, &out.Store.UserID, &out.Customer.UserID, &out.Customer.Name,
 		&out.Customer.Address, &out.PaymentLabel, &acceptedAt, &out.CancelReason, &out.CancelNote, &cancelledOn,
-		&out.RefundAmount, &out.RefundPaidBy, &paid)
+		&out.RefundAmount, &out.RefundPaidBy, &paid, &out.CreditUsed, &askedOn, &askReason)
 	if err != nil {
 		return out, fmt.Errorf("read order: %w", err)
 	}
 	out.PaidOnline = math.Round(paid*100) / 100
+	out.AcceptedAt = acceptedAt
+	if askedOn != nil {
+		out.CancelAsk = &OrderCancelAsk{On: *askedOn, Reason: askReason}
+	}
 	out.Store.Name, out.Store.Type = out.StoreName, out.StoreType
 	if out.RiderID != "" {
 		rider, err := riderParty(ctx, r.db, out.RiderID)
@@ -482,7 +497,7 @@ FROM delivery_trace_events WHERE order_id = $1 ORDER BY timestamp, id`, orderID)
 const paidOnlineSQL = `greatest(0,
   coalesce((SELECT sum(p.amount_captured - coalesce(p.amount_refunded, 0)) FROM payments p
             WHERE p.order_id = o.id AND NOT coalesce(p.is_cod, false)), 0)
-  - coalesce((SELECT sum(f.amount) FROM refunds f WHERE f.order_id = o.id AND f.payment_id IS NULL AND f.status = 'approved'), 0))::float8`
+  - coalesce((SELECT sum(f.amount) FROM refunds f WHERE f.order_id = o.id AND f.payment_id IS NULL AND ` + liveRefundSQL + `), 0))::float8`
 
 // riderStatusEchoes are the steps a rider's app logs alongside the status
 // change it makes.
@@ -713,6 +728,17 @@ type CancelInput struct {
 // online (all or part) and charges it to the store's or the rider's fleet's
 // next payout, or to Trdin. The customer, store and rider are told.
 func (r *OrderControlRepository) Cancel(ctx context.Context, adminID, orderID string, in CancelInput) error {
+	return r.cancelForTrdin(ctx, adminID, "admin", -1, orderID, in)
+}
+
+// DeskCancel is Cancel for a support agent or supervisor answering a
+// customer's request to cancel: the refund may be at most their limit
+// (negative: no limit).
+func (r *OrderControlRepository) DeskCancel(ctx context.Context, staffID string, limit float64, orderID string, in CancelInput) error {
+	return r.cancelForTrdin(ctx, staffID, "support", limit, orderID, in)
+}
+
+func (r *OrderControlRepository) cancelForTrdin(ctx context.Context, adminID, actor string, limit float64, orderID string, in CancelInput) error {
 	if !slices.Contains(CancelReasons, in.Reason) {
 		return fmt.Errorf("%w: pick why", ErrBadCancel)
 	}
@@ -747,6 +773,9 @@ func (r *OrderControlRepository) Cancel(ctx context.Context, adminID, orderID st
 			return fmt.Errorf("%w: choose the refund", ErrBadCancel)
 		}
 		refund = math.Round(refund*100) / 100
+		if limit >= 0 && refund > limit+0.001 {
+			return fmt.Errorf("%w: you may refund up to %.2f", ErrOverLimit, limit)
+		}
 		switch in.Payer {
 		case "store":
 			if kind, payer, err = payerFor(ctx, tx, orderID, "restaurant"); err != nil {
@@ -775,18 +804,25 @@ func (r *OrderControlRepository) Cancel(ctx context.Context, adminID, orderID st
 WHERE order_id = $1 AND status NOT IN ('delivered', 'cancelled')`, orderID); err != nil {
 		return fmt.Errorf("cancel order: %w", err)
 	}
+	if err := settleCancelledMoney(ctx, tx, orderID); err != nil {
+		return err
+	}
 	if refund > 0 {
 		if _, err := tx.Exec(ctx, `INSERT INTO refunds (id, user_id, amount, reason, status, refund_date, created_on,
-  last_updated_on, created_by, order_id)
+  last_updated_on, created_by, order_id, origin, method, paid_by, payer_id, decided_by, decided_on)
 VALUES ($1, nullif($2, ''), $3, $4, 'approved', localtimestamp, localtimestamp, localtimestamp,
-  (SELECT id FROM users WHERE id = $5), $6)`, GetIdToRecord("RFND"), o.user, refund, "Cancelled by Trdin: "+in.Reason,
-			adminID, orderID); err != nil {
+  (SELECT id FROM users WHERE id = $5), $6, 'cancel', 'gateway', $7, nullif($8, ''), $5, localtimestamp)`,
+			GetIdToRecord("RFND"), o.user, refund, "Cancelled by Trdin: "+in.Reason, adminID, orderID, kind, payer); err != nil {
 			return fmt.Errorf("record refund: %w", err)
 		}
 	}
 	note := in.Reason
 	if refund > 0 {
 		note = fmt.Sprintf("%s · refund %.2f paid by %s", in.Reason, refund, kind)
+	}
+	if actor != "admin" {
+		// The trace log knows Trdin only as admin; the note says who.
+		note = actor + " · " + note
 	}
 	if err := logOrder(ctx, tx, orderID, "trdin_cancelled", "admin", note); err != nil {
 		return err
@@ -942,7 +978,7 @@ func (r *OrderControlRepository) RunRules(ctx context.Context) error {
 
 	// Each part runs even when another fails, so one bad order doesn't stop
 	// the rest.
-	errs := []error{r.liftEnded(ctx)}
+	errs := []error{r.liftEnded(ctx), r.expireStockAsks(ctx)}
 	rules, err := r.Rules(ctx)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
@@ -1060,11 +1096,14 @@ func (r *OrderControlRepository) autoCancel(ctx context.Context, orderID string,
   last_updated_on = localtimestamp WHERE id = $1`, orderID, paid, kind); err != nil {
 		return fmt.Errorf("cancel order: %w", err)
 	}
+	if err := settleCancelledMoney(ctx, tx, orderID); err != nil {
+		return err
+	}
 	if paid > 0 {
 		if _, err := tx.Exec(ctx, `INSERT INTO refunds (id, user_id, amount, reason, status, refund_date, created_on,
-  last_updated_on, order_id)
+  last_updated_on, order_id, origin, method, paid_by, decided_on)
 VALUES ($1, nullif($2, ''), $3, 'Cancelled: the store didn''t accept in time', 'approved', localtimestamp, localtimestamp,
-  localtimestamp, $4)`, GetIdToRecord("RFND"), o.user, paid, orderID); err != nil {
+  localtimestamp, $4, 'cancel', 'gateway', 'trdin', localtimestamp)`, GetIdToRecord("RFND"), o.user, paid, orderID); err != nil {
 			return fmt.Errorf("record refund: %w", err)
 		}
 	}

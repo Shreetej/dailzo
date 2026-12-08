@@ -185,19 +185,6 @@ func (r *MarketingRepository) GetAdPacks(ctx context.Context) ([]models.AdPack, 
 	return packs, rows.Err()
 }
 
-func (r *MarketingRepository) MarkOrderItemsOutOfStock(ctx context.Context, orderID string, productIDs []string) error {
-	query := `INSERT INTO order_out_of_stock_items (order_id, product_id)
-	          VALUES ($1, $2)
-	          ON CONFLICT (order_id, product_id) DO NOTHING`
-
-	for _, productID := range productIDs {
-		if _, err := r.db.Exec(ctx, query, orderID, productID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (r *MarketingRepository) GetOrderOutOfStockItems(ctx context.Context, orderID string) ([]string, error) {
 	query := `SELECT product_id FROM order_out_of_stock_items WHERE order_id = $1`
 

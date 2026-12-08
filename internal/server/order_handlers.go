@@ -45,6 +45,12 @@ func (s *Server) PatchOrdersOrderIdStatus(c *fiber.Ctx, orderId string) error {
 	if !models.IsValidOrderStatus(status) {
 		return response.BadRequest(c, "Invalid status value")
 	}
+	// Cancelling moves money and tells people, which a bare status change
+	// doesn't: stores use PATCH /vendor/orders/{id}/status, Trdin the Live
+	// orders cancel, customers POST /orders/{id}/cancel.
+	if status == "cancelled" {
+		return response.Error(c, fiber.StatusConflict, "USE_CANCEL", "cancel the order from its cancel action, not by setting its status")
+	}
 
 	// Same rules as PATCH /vendor/orders/:id/status (repository.
 	// CheckStatusChange). Picking up and delivering need the pickup and

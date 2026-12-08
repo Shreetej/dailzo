@@ -116,6 +116,8 @@ func (c *DeliveryAnalyticsController) SetOnline(ctx *fiber.Ctx) error {
 			return response.Error(ctx, fiber.StatusForbidden, "FLEET_SUSPENDED", err.Error())
 		case errors.Is(err, repository.ErrRiderSuspended):
 			return response.Error(ctx, fiber.StatusForbidden, "RIDER_SUSPENDED", err.Error())
+		case errors.Is(err, repository.ErrHoldingOrders):
+			return response.Error(ctx, fiber.StatusConflict, "HOLDING_ORDERS", err.Error())
 		}
 		if body.IsOnline {
 			// SetOnline only returns an error going online — pending-approval

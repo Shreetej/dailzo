@@ -118,6 +118,23 @@ func (r *StorefrontRepository) GetProducts(ctx context.Context, categoryID, outl
 		return nil, err
 	}
 	annotateDishTimes(products, clockNow())
+	open, err := r.storesOpen(ctx, clockNow())
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range products {
+		id, _ := p["restaurant_id"].(string)
+		if id == "" {
+			id, _ = p["outlet_id"].(string)
+		}
+		s, ok := open[strings.TrimSpace(id)]
+		if !ok {
+			s = StoreOpen{Open: true}
+		}
+		p["store_open"] = s.Open
+		p["store_closed_reason"] = s.ClosedReason
+		p["store_opens_at"] = s.OpensAt
+	}
 	return products, nil
 }
 
@@ -183,7 +200,16 @@ func (r *StorefrontRepository) GetRestaurants(ctx context.Context) ([]map[string
 	if err != nil {
 		return nil, err
 	}
-	return collectMaps(rows)
+	list, err := collectMaps(rows)
+	if err != nil {
+		return nil, err
+	}
+	open, err := r.storesOpen(ctx, clockNow())
+	if err != nil {
+		return nil, err
+	}
+	annotateStoresOpen(list, "id", open)
+	return list, nil
 }
 
 // PopularParams bounds the popularity window: 1–90 days, 1–30 rows. Out of
@@ -360,6 +386,20 @@ func (r *StorefrontRepository) AddCartItem(
 	}
 	if err := checkDishTimes(name, rawTimes, clockNow()); err != nil {
 		return "", err
+	}
+	var storeID string
+	if err := r.db.QueryRow(ctx, `SELECT coalesce(restaurant_id, outlet_id, '') FROM food_products WHERE trim(id) = trim($1)`,
+		productID).Scan(&storeID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("read dish store: %w", err)
+	}
+	if storeID != "" {
+		store, open, err := StoreOpenNow(ctx, r.db, storeID, clockNow())
+		if err != nil {
+			return "", err
+		}
+		if !open.Open {
+			return "", &StoreClosedError{Store: store, StoreOpen: open}
+		}
 	}
 
 	if cartType == "food" {
@@ -644,6 +684,14 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 		if !ok {
 			return nil, ErrStoreNotAvailable
 		}
+		// Switched off by its owner, or outside its opening hours.
+		name, open, err := StoreOpenNow(ctx, tx, id, checkAt)
+		if err != nil {
+			return nil, err
+		}
+		if !open.Open {
+			return nil, &StoreClosedError{Store: name, StoreOpen: open}
+		}
 	}
 	tip := toFloat(meta["tip"])
 	if tip < 0 || tip > MaxTip || math.IsNaN(tip) {
@@ -734,6 +782,14 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 	if err != nil {
 		return nil, err
 	}
+	// Trdin credit is used first when the customer asks for it; the rider
+	// collects only the rest.
+	creditUsed := 0.0
+	if b, _ := meta["use_credit"].(bool); b {
+		if creditUsed, err = useCredit(ctx, tx, userID, orderID, total); err != nil {
+			return nil, err
+		}
+	}
 
 	// decrement stock best-effort (only for products that track stock)
 	for _, line := range cart {
@@ -764,6 +820,7 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 		"total_amount": total, "orderAmt": total, "items": items,
 		"cart_type": cartType, "restaurant_name": restaurantName,
 		"delivery_otp": deliveryOTP, "estimated_delivery_time": estimatedDeliveryTime,
+		"credit_used": creditUsed, "to_pay": math.Round((total-creditUsed)*100) / 100,
 	}, nil
 }
 
@@ -776,7 +833,9 @@ func (r *StorefrontRepository) GetMyOrders(ctx context.Context, userID string) (
 		       delivery_fee::float8 AS delivery_fee, tax_amount::float8 AS tax_amount,
 		       tip::float8 AS tip, order_date, cart_type, items, customer_name,
 		       delivery_address, payment_method, image_path, delivery_otp,
-		       estimated_delivery_time
+		       estimated_delivery_time, accepted_at, cancel_asked_on, cancel_reason,
+		       stock_asked_on, stock_items, stock_new_total::float8 AS stock_new_total, stock_answer, removed_items,
+		       credit_used::float8 AS credit_used
 		FROM orders
 		WHERE user_id = $1
 		ORDER BY order_date DESC NULLS LAST LIMIT 100`, userID)
@@ -1116,7 +1175,9 @@ func (r *StorefrontRepository) GetOrder(ctx context.Context, orderID string) (ma
 		       delivery_fee::float8 AS delivery_fee, tax_amount::float8 AS tax_amount,
 		       tip::float8 AS tip, order_date, cart_type, items, customer_name,
 		       delivery_address, payment_method, image_path, delivery_otp, pickup_otp,
-		       estimated_delivery_time
+		       estimated_delivery_time, accepted_at, cancel_asked_on, cancel_reason,
+		       stock_asked_on, stock_items, stock_new_total::float8 AS stock_new_total, stock_answer, removed_items,
+		       credit_used::float8 AS credit_used
 		FROM orders WHERE id = $1`, orderID)
 	if err != nil {
 		return nil, err
@@ -1172,19 +1233,27 @@ func (r *StorefrontRepository) CreateComplaint(ctx context.Context, userID strin
 	now := time.Now()
 	// Resolve order_id via a subquery so a stale/unknown reference collapses to
 	// NULL instead of violating the FK (which would 500 the whole request).
-	_, err := r.db.Exec(ctx, `
+	// Without an order there is no partner to ask first, so it goes straight
+	// to Trdin's support desk.
+	var status string
+	err := r.db.QueryRow(ctx, `
 		INSERT INTO complaints (id, order_id, user_id, complaint_type, description,
 		                        status, priority, created_on, last_updated_on,
-		                        requested_refund, photo_urls)
-		VALUES ($1,(SELECT id FROM orders WHERE id=$2),$3,$4,$5,'open',$6,$7,$7,$8,$9::jsonb)`,
+		                        requested_refund, photo_urls, partner_due_on, escalated_on, escalated_by)
+		SELECT $1, o.id, $3, $4, $5, CASE WHEN o.id IS NULL THEN 'escalated' ELSE 'open' END, $6, $7, $7, $8, $9::jsonb,
+		       CASE WHEN o.id IS NULL THEN NULL ELSE localtimestamp + interval '2 hours' END,
+		       CASE WHEN o.id IS NULL THEN localtimestamp END,
+		       CASE WHEN o.id IS NULL THEN 'customer' END
+		FROM (SELECT 1) one LEFT JOIN orders o ON o.id = $2
+		RETURNING status`,
 		id, nullIfEmpty(orderID), userID,
 		strVal(body["complaint_type"]), strVal(body["description"]),
 		defaultStr(strVal(body["priority"]), "medium"), now,
-		asked, complaintPhotos(body["photo_urls"]))
+		asked, complaintPhotos(body["photo_urls"])).Scan(&status)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"id": id, "status": "open"}, nil
+	return map[string]any{"id": id, "status": status}, nil
 }
 
 // requestedRefund is the amount the customer asked back, if any.
@@ -1236,7 +1305,18 @@ func (r *StorefrontRepository) CreateRefund(ctx context.Context, userID string, 
 		return nil, err
 	}
 	amount := toFloat(body["amount"])
-	if !(amount > 0) || amount > total {
+	// What is left to refund on the order after refunds already given, and
+	// one open request at a time.
+	var given float64
+	var open bool
+	if err := r.db.QueryRow(ctx, `SELECT coalesce(sum(f.amount) FILTER (WHERE `+liveRefundSQL+`), 0)::float8,
+  coalesce(bool_or(f.status = 'requested'), false) FROM refunds f WHERE f.order_id = $1`, orderID).Scan(&given, &open); err != nil {
+		return nil, fmt.Errorf("check refunds of %s: %w", orderID, err)
+	}
+	if open {
+		return nil, ErrRefundAlreadyAsked
+	}
+	if !(amount > 0) || amount > total-given+0.001 {
 		return nil, ErrBadRefundAmount
 	}
 	if paymentID != "" {
@@ -1253,8 +1333,8 @@ func (r *StorefrontRepository) CreateRefund(ctx context.Context, userID string, 
 	now := time.Now()
 	_, err = r.db.Exec(ctx, `
 		INSERT INTO refunds (id, payment_id, user_id, amount, reason, status,
-		                     refund_date, created_on, last_updated_on, created_by, order_id)
-		VALUES ($1,$2,$3,$4,$5,'requested',$6,$6,$6,$3,$7)`,
+		                     refund_date, created_on, last_updated_on, created_by, order_id, origin)
+		VALUES ($1,$2,$3,$4,$5,'requested',$6,$6,$6,$3,$7,'request')`,
 		id, nullIfEmpty(paymentID), userID,
 		amount, strVal(body["reason"]), now,
 		orderID)

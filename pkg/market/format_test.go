@@ -96,3 +96,21 @@ func TestEveryRoleHasDocsInEveryCountry(t *testing.T) {
 		}
 	}
 }
+
+// The joining map starts at the city's centre when the phone's location is
+// off, so every city needs one.
+func TestEveryCityHasACentre(t *testing.T) {
+	for code, c := range countries {
+		if len(c.Cities) == 0 {
+			t.Errorf("%s: no cities", code)
+		}
+		for _, city := range c.Cities {
+			if city.Lat == 0 || city.Lng == 0 || city.Lat < -90 || city.Lat > 90 || city.Lng < -180 || city.Lng > 180 || city.Name.Ar == "" {
+				t.Errorf("%s/%s: centre %v,%v", code, city.Code, city.Lat, city.Lng)
+			}
+		}
+		if s := c.Spec("delivery_partner", "en"); s.Cities[0].Lat != c.Cities[0].Lat {
+			t.Errorf("%s: spec drops the city centre", code)
+		}
+	}
+}

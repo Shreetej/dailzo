@@ -24,8 +24,10 @@ type SpecDoc struct {
 }
 
 type SpecOption struct {
-	Code string `json:"code"`
-	Name string `json:"name"`
+	Code string  `json:"code"`
+	Name string  `json:"name"`
+	Lat  float64 `json:"lat,omitempty"` // a city's centre
+	Lng  float64 `json:"lng,omitempty"`
 }
 
 type Spec struct {
@@ -75,7 +77,7 @@ func (c *Country) Spec(role, lang string) Spec {
 		Cities: []SpecOption{}, Address: []SpecField{}, Docs: []SpecDoc{}, Options: map[string][]SpecOption{},
 	}
 	for _, o := range c.Cities {
-		s.Cities = append(s.Cities, SpecOption{Code: o.Code, Name: o.Name.In(lang)})
+		s.Cities = append(s.Cities, SpecOption{Code: o.Code, Name: o.Name.In(lang), Lat: o.Lat, Lng: o.Lng})
 	}
 	for _, f := range c.Address {
 		s.Address = append(s.Address, specField(f, lang))

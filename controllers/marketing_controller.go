@@ -216,30 +216,6 @@ func (c *MarketingController) GetAdPacks(ctx *fiber.Ctx) error {
 	return response.Success(ctx, packs)
 }
 
-// POST /orders/:order_id/out-of-stock
-func (c *MarketingController) MarkOrderItemsOutOfStock(ctx *fiber.Ctx) error {
-	orderID := ctx.Params("order_id")
-	if orderID == "" {
-		return response.BadRequest(ctx, "order id is required")
-	}
-
-	var body struct {
-		ProductIDs []string `json:"product_ids"`
-	}
-	if err := ctx.BodyParser(&body); err != nil || len(body.ProductIDs) == 0 {
-		return response.BadRequest(ctx, "product_ids is required")
-	}
-	// Only the store that sells the order (or admin) says what it is out of.
-	if ok, err := c.orderAccess(ctx, orderID, true); !ok {
-		return err
-	}
-
-	if err := c.repo.MarkOrderItemsOutOfStock(ctx.Context(), orderID, body.ProductIDs); err != nil {
-		return response.InternalError(ctx, "could not mark items out of stock")
-	}
-	return response.SuccessWithMessage(ctx, "Items marked out of stock; customer informed", nil)
-}
-
 // GET /orders/:order_id/out-of-stock
 func (c *MarketingController) GetOrderOutOfStockItems(ctx *fiber.Ctx) error {
 	orderID := ctx.Params("order_id")

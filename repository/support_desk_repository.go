@@ -556,7 +556,13 @@ func (r *SupportDeskRepository) Decide(ctx context.Context, userID, id string, d
 		return ErrNotYours
 	}
 	var paid float64
-	if err := r.db.QueryRow(ctx, `SELECT coalesce(total_amount,0)::float8 FROM orders WHERE id = $1`, c.OrderID).Scan(&paid); err != nil {
+	if c.OrderID == "" {
+		// Complaints made without an order can be settled, but a refund
+		// belongs to an order: the customer asks for it from that order.
+		if d.Refund > 0 {
+			return fmt.Errorf("%w: this complaint has no order to refund", ErrBadRefund)
+		}
+	} else if err := r.db.QueryRow(ctx, `SELECT coalesce(total_amount,0)::float8 FROM orders WHERE id = $1`, c.OrderID).Scan(&paid); err != nil {
 		return fmt.Errorf("decide complaint: %w", err)
 	}
 	if paid > 0 && d.Refund > paid+0.001 {
@@ -588,7 +594,7 @@ WHERE id = $1 AND status NOT IN ('resolved','closed')`, id, status, d.Culprit, d
 		return ErrCaseClosed
 	}
 	if d.Refund > 0 {
-		if err := insertComplaintRefund(ctx, tx, id, c.OrderID, d.Refund, userID); err != nil {
+		if err := insertComplaintRefund(ctx, tx, id, c.OrderID, d.Refund, userID, kind, payer); err != nil {
 			return err
 		}
 	}

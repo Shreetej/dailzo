@@ -11,6 +11,8 @@ import (
 	"dailzo/middleware"
 	"dailzo/models"
 	"dailzo/payments"
+	"dailzo/pkg/assist"
+	"dailzo/pkg/assist/onnxembed"
 	"dailzo/pkg/i18n"
 	"dailzo/pkg/response"
 	"dailzo/pkg/storage"
@@ -116,8 +118,29 @@ func main() {
 		joinFiles, fileLinks = store, store
 	}
 	// Trdin Assist: the customer chat, answered from help topics, with a
-	// hand-off to a person (agents are admins).
-	supportController := controllers.NewSupportController(repository.NewSupportRepository(db.DB), nil)
+	// hand-off to a person (agents are admins). It matches messages by
+	// meaning with a small multilingual model when the server is built with
+	// it (the Dockerfile does) and ASSIST_MODEL_DIR is set; otherwise, or if
+	// the model won't load, by keywords.
+	var assistMatcher assist.Matcher
+	if dir := os.Getenv("ASSIST_MODEL_DIR"); dir != "" {
+		model, closeModel, err := onnxembed.Load(dir, os.Getenv("ONNXRUNTIME_LIB"))
+		if err != nil {
+			log.Warn().Err(err).Msg("assist: model not loaded, matching by keywords")
+		} else {
+			defer closeModel()
+			assistMatcher = assist.NewEmbedMatcher(model, onnxembed.Thresholds)
+			log.Info().Msg("assist: matching by meaning (embedding model)")
+		}
+	}
+	supportController := controllers.NewSupportController(repository.NewSupportRepository(db.DB), assistMatcher)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := supportController.WarmAssist(ctx); err != nil {
+			log.Warn().Err(err).Msg("assist: warm-up failed; the first message will be slower")
+		}
+	}()
 	storefrontRepo := repository.NewStorefrontRepository(db.DB)
 	// Fees and VAT are a server-owned policy an admin edits, not constants in
 	// the mobile apps.
@@ -186,6 +209,7 @@ func main() {
 	// actions ending, once a minute. An advisory lock keeps it to one
 	// instance at a time.
 	orderControlRepo := repository.NewOrderControlRepository(db.DB)
+	payoutRepo := repository.NewPayoutRepository(db.DB)
 	trdinControl := controllers.NewTrdinControlController(orderControlRepo, repository.NewPartnerActionsRepository(db.DB))
 	go func() {
 		t := time.NewTicker(time.Minute)
@@ -198,6 +222,9 @@ func main() {
 				runCtx, cancel := context.WithTimeout(jobCtx, 50*time.Second)
 				if err := orderControlRepo.RunRules(runCtx); err != nil {
 					log.Error().Err(err).Msg("order rules run failed")
+				}
+				if err := payoutRepo.MakeDueWeeks(runCtx); err != nil {
+					log.Error().Err(err).Msg("weekly payouts failed")
 				}
 				cancel()
 			}
@@ -373,7 +400,6 @@ func main() {
 	v1.Get("/marketing/ads/packs", marketingController.GetAdPacks)
 	v1.Get("/vendor/marketing/discounts", jwtHandler, marketingController.GetMyDiscounts)
 	v1.Get("/vendor/marketing/ads", jwtHandler, marketingController.GetMyAdCampaigns)
-	v1.Post("/orders/:order_id/out-of-stock", jwtHandler, marketingController.MarkOrderItemsOutOfStock)
 	v1.Get("/orders/:order_id/out-of-stock", jwtHandler, marketingController.GetOrderOutOfStockItems)
 	v1.Post("/restaurant/:restaurant_id/outlets", jwtHandler, marketingController.CreateVendorOutlet)
 
@@ -432,7 +458,6 @@ func main() {
 	v1.Get("/vendor/products/:id/options", jwtHandler, productOptionsController.GetOptions)
 	v1.Put("/vendor/products/:id/options", jwtHandler, productOptionsController.SaveOptions)
 	v1.Post("/refunds", jwtHandler, storefrontController.CreateRefund)
-	v1.Get("/my-refunds", jwtHandler, storefrontController.GetRefunds)
 
 	// Vendor Product Intelligence analytics.
 	v1.Get("/analytics/vendor/products/trending", jwtHandler, analyticsController.ProductTrends)
@@ -598,6 +623,8 @@ func main() {
 	v1.Get("/delivery/available", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.GetDeliveryAvailable)
 	v1.Post("/delivery/available/:orderId/claim", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.PostDeliveryAvailableClaim)
 	v1.Post("/delivery/available/:orderId/skip", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.PostDeliveryAvailableSkip)
+	v1.Get("/delivery/limits", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.GetDeliveryLimits)
+	v1.Post("/delivery/ask-handover", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.PostDeliveryAskHandover)
 	v1.Post("/delivery/orders/:orderId/arrived", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.PostDeliveryArrivedStore)
 	v1.Get("/delivery/trips", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.GetDeliveryTrips)
 	// Live location ping -> feeds the websocket hub so /ws/delivery/track/:orderId
@@ -678,6 +705,43 @@ func main() {
 	v1.Post("/desk/chats/:id/messages", jwtHandler, desk.Staff, supportController.AgentReply)
 	v1.Post("/desk/chats/:id/resolve", jwtHandler, desk.Staff, supportController.AgentResolve)
 	v1.Post("/desk/chats/:id/send-to-admin", jwtHandler, desk.Staff, desk.ChatToAdmin)
+	// A customer cancels before the store accepts, or then asks Trdin to;
+	// support cancels within their refund limit.
+	orderCancel := controllers.NewOrderCancelController(orderControlRepo, repository.NewSupportRepository(db.DB), storefrontRepo)
+	v1.Post("/orders/:id/cancel", jwtHandler, orderCancel.Cancel)
+	v1.Post("/orders/:id/ask-cancel", jwtHandler, orderCancel.AskCancel)
+	v1.Get("/desk/orders/:id", jwtHandler, desk.Staff, trdinControl.Order)
+	v1.Post("/desk/orders/:id/cancel", jwtHandler, desk.Staff, orderCancel.DeskCancel)
+	// A store runs out of an item: the customer goes on without it or
+	// cancels free; no answer in 5 minutes goes on without it.
+	v1.Post("/orders/:order_id/out-of-stock", jwtHandler, orderCancel.OutOfStock)
+	v1.Post("/orders/:id/out-of-stock/answer", jwtHandler, orderCancel.AnswerOutOfStock)
+	// Refunds: support decides requests within their limit; the customer
+	// takes Trdin credit or a bank transfer, which admin sends.
+	refundDesk := controllers.NewRefundDeskController(repository.NewRefundDesk(db.DB))
+	v1.Get("/my-refunds", jwtHandler, refundDesk.Mine)
+	v1.Get("/my-credit", jwtHandler, refundDesk.Credit)
+	v1.Post("/refunds/:id/method", jwtHandler, refundDesk.Choose)
+	v1.Get("/desk/refunds", jwtHandler, desk.Staff, refundDesk.Queue)
+	v1.Post("/desk/refunds/:id/decide", jwtHandler, desk.Staff, refundDesk.Decide)
+	v1.Post("/admin/refunds/:id/sent", jwtHandler, middleware.AdminOnly(), refundDesk.MarkSent)
+	// Weekly payouts, made every Monday for the week before.
+	payouts := controllers.NewPayoutController(payoutRepo)
+	v1.Get("/admin/payouts", jwtHandler, middleware.AdminOnly(), payouts.AdminWeek)
+	v1.Post("/admin/payouts/make", jwtHandler, middleware.AdminOnly(), payouts.MakeWeek)
+	v1.Get("/admin/payouts/:id", jwtHandler, middleware.AdminOnly(), payouts.One)
+	v1.Post("/admin/payouts/:id/paid", jwtHandler, middleware.AdminOnly(), payouts.MarkPaid)
+	v1.Get("/admin/fleets/:id/pay", jwtHandler, middleware.AdminOnly(), payouts.FleetPay)
+	v1.Put("/admin/fleets/:id/trip-rate", jwtHandler, middleware.AdminOnly(), payouts.SetTripRate)
+	v1.Put("/admin/fleets/:id/shift-rule", jwtHandler, middleware.AdminOnly(), payouts.SetRequireShift)
+	v1.Get("/admin/fleets/:id/cash-held", jwtHandler, middleware.AdminOnly(), payouts.CashHeld)
+	v1.Post("/admin/riders/:id/cash-handed-in", jwtHandler, middleware.AdminOnly(), payouts.CashHandedIn)
+	v1.Get("/partner/payouts", jwtHandler, payouts.Mine)
+	v1.Get("/partner/payouts/:id", jwtHandler, payouts.One)
+	v1.Get("/delivery-vendor/rider-payout", jwtHandler, payouts.MyFleetPay)
+	v1.Get("/delivery-vendor/cash-held", jwtHandler, payouts.MyCashHeld)
+	v1.Put("/delivery-vendor/rider-payout", jwtHandler, payouts.SetRiderPayout)
+	v1.Get("/delivery/rider-payout", jwtHandler, middleware.DeliveryOnly(), payouts.MyRiderPay)
 	v1.Post("/admin/support/team", jwtHandler, middleware.AdminOnly(), desk.AddStaff)
 	v1.Patch("/admin/support/team/:id", jwtHandler, middleware.AdminOnly(), desk.UpdateStaff)
 	v1.Put("/admin/support/settings", jwtHandler, middleware.AdminOnly(), desk.SaveSettings)
@@ -694,6 +758,7 @@ func main() {
 	// country's documents and formats (pkg/market).
 	joinController := controllers.NewJoinController(repository.NewJoinRepository(db.DB, joinFiles), configRepo, fileLinks)
 	v1.Get("/join/spec", jwtHandler, joinController.Spec)
+	v1.Get("/join/spec/:role", joinController.PublicSpec)
 	v1.Get("/join/draft", jwtHandler, joinController.Draft)
 	v1.Put("/join/draft/:step", jwtHandler, joinController.Save)
 	v1.Post("/join/submit", jwtHandler, joinController.Submit)

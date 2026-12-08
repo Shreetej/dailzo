@@ -69,7 +69,9 @@ type ComplaintCase struct {
 	PartnerReply    string     `json:"partner_reply"`
 	EscalatedAt     *time.Time `json:"escalated_at,omitempty"`
 	// EscalatedBy says why it came to Trdin: "partner" (they asked),
-	// "overdue" (no reply in time), "supervisor", or "" when not known.
+	// "overdue" (no reply in time), "supervisor", "fleet" (the rider's fleet
+	// asked Trdin to step in), "customer" (no order, so no partner to ask
+	// first), or "" when not known.
 	EscalatedBy     string     `json:"escalated_by"`
 	AgentID         string     `json:"agent_id"`
 	AgentName       string     `json:"agent_name"`
@@ -123,7 +125,7 @@ SELECT c.id, coalesce(c.order_id,''), coalesce(c.complaint_type,'other'), coales
        coalesce(floor(extract(epoch FROM (c.escalated_on + interval '2 hours' - localtimestamp)) / 60), 0)::int,
        coalesce(c.assigned_agent_id,'') <> '' AND c.status = 'escalated'
 FROM complaints c
-JOIN orders o ON o.id = c.order_id
+LEFT JOIN orders o ON o.id = c.order_id
 LEFT JOIN users u ON u.id = c.user_id
 LEFT JOIN users ag ON ag.id = c.assigned_agent_id
 LEFT JOIN LATERAL (SELECT picked_up_at, delivered_at, delivery_person_id FROM delivery_tasks
@@ -154,15 +156,15 @@ func stageOf(status string, needsAdmin bool) string {
 // ones those business ids sold (nil keeps all of them).
 func scanCase(row pgx.Row, owner []string) (ComplaintCase, error) {
 	var (
-		c                             ComplaintCase
-		status                        string
-		needsAdmin                    bool
-		photos, items                 []byte
-		escalatedBy                   *string
-		assignedOn                    *time.Time
-		orderRest, orderOutlet        string
-		ordered                       time.Time
-		accepted, pickedUp, delivered *time.Time
+		c                      ComplaintCase
+		status                 string
+		needsAdmin             bool
+		photos, items          []byte
+		escalatedBy            *string
+		assignedOn             *time.Time
+		orderRest, orderOutlet string
+		ordered, accepted      *time.Time
+		pickedUp, delivered    *time.Time
 	)
 	err := row.Scan(&c.ID, &c.OrderID, &c.Type, &c.Description, &status, &needsAdmin, &c.CreatedAt, &c.DueAt,
 		&c.MinutesLeft, &c.RequestedRefund, &photos, &c.CustomerName, &c.PartnerName, &c.PartnerReply,
@@ -171,7 +173,7 @@ func scanCase(row pgx.Row, owner []string) (ComplaintCase, error) {
 		&items, &orderRest, &orderOutlet, &ordered, &accepted, &pickedUp, &delivered, &c.RiderName, &c.PromisedAt, &c.DeskMinutesLeft, &c.Taken)
 	if escalatedBy != nil {
 		switch *escalatedBy {
-		case "overdue", "supervisor":
+		case "overdue", "supervisor", "fleet", "customer":
 			c.EscalatedBy = *escalatedBy
 		case "":
 		default:
@@ -233,7 +235,7 @@ func scanCase(row pgx.Row, owner []string) (ComplaintCase, error) {
 		}
 	}
 	c.Timeline = []CaseEvent{}
-	add(&ordered, "ordered", "order")
+	add(ordered, "ordered", "order")
 	add(accepted, "accepted", "order")
 	add(pickedUp, "picked_up", "order")
 	add(delivered, "delivered", "order")
@@ -362,19 +364,20 @@ WHERE id = $1 AND status IN ('open','investigating')`, id, amount, kind, payer, 
 	if tag.RowsAffected() == 0 {
 		return ErrCaseClosed
 	}
-	if err := insertComplaintRefund(ctx, tx, id, c.OrderID, amount, actor); err != nil {
+	if err := insertComplaintRefund(ctx, tx, id, c.OrderID, amount, actor, kind, payer); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
 // insertComplaintRefund records the money going back to the customer.
-func insertComplaintRefund(ctx context.Context, tx pgx.Tx, complaintID, orderID string, amount float64, actor string) error {
+func insertComplaintRefund(ctx context.Context, tx pgx.Tx, complaintID, orderID string, amount float64, actor, kind, payer string) error {
 	_, err := tx.Exec(ctx, `
-INSERT INTO refunds (id, user_id, amount, reason, status, refund_date, created_on, last_updated_on, created_by, order_id)
+INSERT INTO refunds (id, user_id, amount, reason, status, refund_date, created_on, last_updated_on, created_by, order_id,
+  origin, paid_by, payer_id, decided_by, decided_on)
 SELECT $1, c.user_id, $2, 'Complaint ' || c.id, 'approved', localtimestamp, localtimestamp, localtimestamp,
-       (SELECT id FROM users WHERE id = $4), $3
-FROM complaints c WHERE c.id = $5`, GetIdToRecord("RFND"), amount, orderID, actor, complaintID)
+       (SELECT id FROM users WHERE id = $4), $3, 'complaint', nullif($6, ''), nullif($7, ''), $4, localtimestamp
+FROM complaints c WHERE c.id = $5`, GetIdToRecord("RFND"), amount, orderID, actor, complaintID, kind, payer)
 	if err != nil {
 		return fmt.Errorf("record refund: %w", err)
 	}

@@ -369,7 +369,8 @@ func (r *DeliveryVendorRepository) EscalateComplaint(ctx context.Context, vendor
 
 	tag, err := r.db.Exec(ctx, `
 		UPDATE complaints
-		SET status = 'escalated', priority = 'critical', resolution_notes = $1, last_updated_on = $2
+		SET status = 'escalated', priority = 'critical', resolution_notes = $1, last_updated_on = $2,
+		    escalated_on = coalesce(escalated_on, localtimestamp), escalated_by = coalesce(escalated_by, 'fleet')
 		WHERE id = $3 AND status NOT IN ('resolved', 'closed')`,
 		combined, now, complaintID)
 	if err != nil {

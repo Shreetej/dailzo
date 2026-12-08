@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"time"
 
@@ -97,12 +98,37 @@ func (c *JoinController) Spec(ctx *fiber.Ctx) error {
 	if !ok {
 		return resp
 	}
+	return c.spec(ctx, role)
+}
+
+// GET /join/spec/:role — the same before signing in, so the create-account
+// screen can show the country's mobile format. It holds only the country's
+// rules and choices, nothing about anyone.
+func (c *JoinController) PublicSpec(ctx *fiber.Ctx) error {
+	role := ctx.Params("role")
+	if !market.Roles[role] {
+		return response.NotFound(ctx, "no such kind of partner")
+	}
+	return c.spec(ctx, role)
+}
+
+func (c *JoinController) spec(ctx *fiber.Ctx, role string) error {
+	spec, err := c.specFor(ctx, market.Live(), role)
+	if err != nil {
+		return c.failed(ctx, err, "join spec")
+	}
+	return response.Success(ctx, fiber.Map{"spec": spec, "steps": repository.JoinSteps[role]})
+}
+
+// specFor is what country asks of role, in the caller's language, with the
+// lists Trdin's admin keeps (kinds of food, store types, vehicles, ...).
+func (c *JoinController) specFor(ctx *fiber.Ctx, country *market.Country, role string) (market.Spec, error) {
 	l := lang(ctx)
-	spec := market.Live().Spec(role, l)
+	spec := country.Spec(role, l)
 	for _, kind := range market.OptionKinds[role] {
 		items, err := c.config.ListOptions(ctx.Context(), kind, l)
 		if err != nil {
-			return c.failed(ctx, err, "join spec")
+			return spec, fmt.Errorf("join spec %s: %w", kind, err)
 		}
 		list := []market.SpecOption{}
 		for _, it := range items {
@@ -110,7 +136,7 @@ func (c *JoinController) Spec(ctx *fiber.Ctx) error {
 		}
 		spec.Options[kind] = list
 	}
-	return response.Success(ctx, fiber.Map{"spec": spec, "steps": repository.JoinSteps[role]})
+	return spec, nil
 }
 
 // GET /join/draft — what the partner has filled in so far, and where the
@@ -188,14 +214,17 @@ func (c *JoinController) Application(ctx *fiber.Ctx) error {
 		}
 		links[code] = u
 	}
-	l := lang(ctx)
-	spec := market.Live()
+	country := market.Live()
 	if cc, ok := market.Get(app.Country); ok {
-		spec = cc
+		country = cc
+	}
+	spec, err := c.specFor(ctx, country, app.Role)
+	if err != nil {
+		return c.failed(ctx, err, "application")
 	}
 	return response.Success(ctx, fiber.Map{
 		"application": app, "links": links, "steps": repository.JoinSteps[app.Role],
-		"spec": spec.Spec(app.Role, l),
+		"spec": spec,
 	})
 }
 

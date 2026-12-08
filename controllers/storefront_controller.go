@@ -142,6 +142,10 @@ func (c *StorefrontController) AddCartItem(ctx *fiber.Ctx) error {
 	if errors.As(err, &notNow) {
 		return response.Error(ctx, fiber.StatusConflict, "DISH_NOT_AVAILABLE", notNow.Error())
 	}
+	var closed *repository.StoreClosedError
+	if errors.As(err, &closed) {
+		return storeClosed(ctx, closed)
+	}
 	if err != nil {
 		return response.InternalError(ctx, "could not add to cart")
 	}
@@ -223,6 +227,10 @@ func (c *StorefrontController) CreateOrder(ctx *fiber.Ctx) error {
 		if errors.Is(err, repository.ErrCartManyRestaurants) {
 			return response.Error(ctx, fiber.StatusConflict, "CART_MANY_RESTAURANTS", "order from one restaurant at a time")
 		}
+		var closed *repository.StoreClosedError
+		if errors.As(err, &closed) {
+			return storeClosed(ctx, closed)
+		}
 		if errors.Is(err, repository.ErrStoreNotAvailable) {
 			return response.Error(ctx, fiber.StatusConflict, "STORE_NOT_TAKING_ORDERS", "this store isn't taking orders right now")
 		}
@@ -246,7 +254,7 @@ func (c *StorefrontController) CreateOrder(ctx *fiber.Ctx) error {
 	if id, _ := order["id"].(string); id != "" {
 		if po, err := c.payments.OrderForPayment(ctx.Context(), id); err != nil {
 			log.Printf("order %s cash payment: %v", id, err)
-		} else if po.IsCash() {
+		} else if po.IsCash() && po.Total > 0.004 {
 			if _, err := c.payments.StartCOD(ctx.Context(), po, "pay-"+id); err != nil {
 				log.Printf("order %s cash payment: %v", id, err)
 			}
@@ -350,6 +358,8 @@ func (c *StorefrontController) UpdateVendorOrderStatus(ctx *fiber.Ctx) error {
 		PickupOtp      string `json:"pickupOtp"`
 		PickupImageURL string `json:"pickupImageUrl"`
 		DeliveryOtp    string `json:"deliveryOtp"`
+		// Why the store cancels: items_ran_out, too_busy, closing_early, other.
+		Reason string `json:"reason"`
 	}
 	if err := ctx.BodyParser(&body); err != nil {
 		return response.BadRequest(ctx, "invalid input")
@@ -439,6 +449,24 @@ func (c *StorefrontController) UpdateVendorOrderStatus(ctx *fiber.Ctx) error {
 				return response.InternalError(ctx, "could not record the cash")
 			}
 		}
+	}
+	// Trdin cancels from Live orders, which refunds and tells everyone.
+	if to == "cancelled" && userType == "admin" {
+		return response.Error(ctx, fiber.StatusConflict, "USE_CANCEL", "cancel the order from Live orders, not by setting its status")
+	}
+	// The store cancelling: the customer and rider are told, the delivery
+	// ends and nothing is charged (repository.StoreCancel).
+	if to == "cancelled" && seller && userType != "admin" {
+		switch err := c.repo.StoreCancel(ctx.Context(), uid, orderID, steps.Status, body.Reason); {
+		case errors.Is(err, repository.ErrStatusChanged):
+			return response.Error(ctx, fiber.StatusConflict, "STATUS_CHANGED", err.Error())
+		case errors.Is(err, repository.ErrOrderClosed):
+			return response.Error(ctx, fiber.StatusConflict, "STATUS_OUT_OF_ORDER", err.Error())
+		case err != nil:
+			log.Printf("order %s store cancel: %v", orderID, err)
+			return response.InternalError(ctx, "could not cancel the order")
+		}
+		return response.SuccessWithMessage(ctx, "updated", nil)
 	}
 	if err := c.repo.UpdateOrderStatus(ctx.Context(), orderID, steps.Status, to); err != nil {
 		if errors.Is(err, repository.ErrStatusChanged) {
@@ -541,6 +569,9 @@ func (c *StorefrontController) CreateRefund(ctx *fiber.Ctx) error {
 		return response.BadRequest(ctx, "invalid input")
 	}
 	created, err := c.repo.CreateRefund(ctx.Context(), uid, body)
+	if errors.Is(err, repository.ErrRefundAlreadyAsked) {
+		return response.Error(ctx, fiber.StatusConflict, "REFUND_ALREADY_ASKED", err.Error())
+	}
 	if errors.Is(err, repository.ErrNotYourOrder) {
 		return response.Forbidden(ctx, err.Error())
 	}
@@ -552,19 +583,6 @@ func (c *StorefrontController) CreateRefund(ctx *fiber.Ctx) error {
 		return response.InternalError(ctx, "could not request refund")
 	}
 	return response.Created(ctx, created)
-}
-
-// GET /my-refunds
-func (c *StorefrontController) GetRefunds(ctx *fiber.Ctx) error {
-	uid := userID(ctx)
-	if uid == "" {
-		return response.Unauthorized(ctx, "authentication required")
-	}
-	list, err := c.repo.GetRefunds(ctx.Context(), uid)
-	if err != nil {
-		return response.InternalError(ctx, "could not fetch refunds")
-	}
-	return response.Success(ctx, list)
 }
 
 // strVal mirrors the repository helper for controller-side validation.
@@ -716,4 +734,11 @@ func (c *StorefrontController) checkPickupPhoto(ctx *fiber.Ctx, orderID, riderID
 			"the photo didn't upload, take it again")
 	}
 	return true, nil
+}
+
+// storeClosed answers 409 STORE_CLOSED, with why (switched_off or hours) and,
+// for hours, when ordering opens (HH:MM) in the details.
+func storeClosed(ctx *fiber.Ctx, e *repository.StoreClosedError) error {
+	return response.ErrorWithDetails(ctx, fiber.StatusConflict, "STORE_CLOSED", e.Error(), []response.ErrorDetail{
+		{Field: "store", Message: e.Store}, {Field: "closed_reason", Message: e.ClosedReason}, {Field: "opens_at", Message: e.OpensAt}})
 }

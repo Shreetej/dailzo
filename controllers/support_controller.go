@@ -53,6 +53,12 @@ var botTexts = map[string]map[string]string{
 		"cancel_cancelled": "This order is already cancelled. Any refund due shows under Refund status.",
 		"handoff":          "I'm passing this to our support team. Someone will reply here.",
 		"resolved":         "Our team marked this as resolved. Message us again any time.",
+		"cancel_asked":     "Your request to cancel order #%s is with Trdin's support team. They'll reply here, usually within a few minutes.",
+		"cancel_ask_msg":   "Please cancel order #%s. Reason: %s.",
+		"r_too_long":       "taking too long",
+		"r_wrong_address":  "wrong address",
+		"r_mistake":        "ordered by mistake",
+		"r_other":          "another reason",
 	},
 	"ar": {
 		"no_order":         "ليس لديك طلب في الطريق الآن.",
@@ -69,6 +75,12 @@ var botTexts = map[string]map[string]string{
 		"cancel_cancelled": "هذا الطلب ملغى بالفعل. أي مبلغ مسترد يظهر في حالة الاسترداد.",
 		"handoff":          "سأحوّل محادثتك إلى فريق الدعم. سيرد عليك أحدهم هنا.",
 		"resolved":         "أغلق فريقنا هذه المحادثة. راسلنا مرة أخرى في أي وقت.",
+		"cancel_asked":     "طلبك لإلغاء الطلب رقم %s لدى فريق دعم تردين. سيردون عليك هنا، عادةً خلال دقائق.",
+		"cancel_ask_msg":   "أرجو إلغاء الطلب رقم %s. السبب: %s.",
+		"r_too_long":       "تأخر كثيرًا",
+		"r_wrong_address":  "العنوان خاطئ",
+		"r_mistake":        "طلبته بالخطأ",
+		"r_other":          "سبب آخر",
 	},
 }
 
@@ -258,6 +270,33 @@ func orderByID(orders []map[string]any, id string) map[string]any {
 	return nil
 }
 
+// matchTopics is what a message is matched against: each topic's titles
+// and examples.
+func matchTopics(topics []repository.HelpTopic) []assist.Topic {
+	list := make([]assist.Topic, 0, len(topics))
+	for _, t := range topics {
+		list = append(list, assist.Topic{ID: t.ID, Examples: append([]string{t.TitleEn, t.TitleAr}, t.Examples...)})
+	}
+	return list
+}
+
+// WarmAssist prepares a matcher that keeps work per example (the embedding
+// model), so the first customer after a deploy isn't kept waiting.
+func (c *SupportController) WarmAssist(ctx context.Context) error {
+	w, ok := c.matcher.(interface{ Warm([]assist.Topic) error })
+	if !ok {
+		return nil
+	}
+	topics, err := c.helpTopics(ctx)
+	if err != nil {
+		return fmt.Errorf("load help topics: %w", err)
+	}
+	if err := w.Warm(matchTopics(topics)); err != nil {
+		return fmt.Errorf("warm assist: %w", err)
+	}
+	return nil
+}
+
 // helpTopics caches the topics for a minute, so edits show up quickly
 // without a query per message.
 func (c *SupportController) helpTopics(ctx context.Context) ([]repository.HelpTopic, error) {
@@ -380,11 +419,10 @@ func (c *SupportController) PostChatMessage(ctx *fiber.Ctx) error {
 		return response.InternalError(ctx, "Could not answer right now")
 	}
 	byID := map[string]repository.HelpTopic{}
-	list := make([]assist.Topic, 0, len(topics))
 	for _, t := range topics {
 		byID[t.ID] = t
-		list = append(list, assist.Topic{ID: t.ID, Examples: append([]string{t.TitleEn, t.TitleAr}, t.Examples...)})
 	}
+	list := matchTopics(topics)
 	var d assist.Decision
 	if _, ok := byID[body.TopicID]; ok {
 		d = assist.Decision{Kind: assist.Answer, TopicID: body.TopicID}

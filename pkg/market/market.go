@@ -59,6 +59,9 @@ type Doc struct {
 type Option struct {
 	Code string
 	Name Text
+	// Lat and Lng are a city's centre, where the joining map starts when
+	// the phone's location is off. Zero for other choices.
+	Lat, Lng float64
 }
 
 // Country is everything the joining steps need for one country.
@@ -201,7 +204,7 @@ func saudiArabia() *Country {
 		Plate: Field{Key: "plate_number", Required: true, Format: "sa_plate",
 			Label: Text{"Plate number", "رقم اللوحة"},
 			Hint:  Text{"As on the plate, e.g. ABC 1234", "كما في اللوحة، مثل أ ب ج 1234"}},
-		Cities: []Option{{Code: "riyadh", Name: Text{"Riyadh", "الرياض"}}},
+		Cities: []Option{{Code: "riyadh", Name: Text{"Riyadh", "الرياض"}, Lat: 24.7136, Lng: 46.6753}},
 		Address: []Field{
 			{Key: "short_address", Format: "sa_short_address",
 				Label: Text{"Short national address (optional)", "العنوان الوطني المختصر (اختياري)"},

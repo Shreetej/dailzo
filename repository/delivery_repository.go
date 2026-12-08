@@ -275,8 +275,25 @@ func (r *DeliveryRepository) GetAvailableOrders(ctx context.Context, riderUserID
 // partner. Returns claimed=false (no error) if another partner claimed it
 // first between the list call and this one, so the caller can show "already
 // taken" instead of a false success.
+//
+// The rider must be online, on a booked shift when their fleet needs one,
+// and carrying fewer than MaxRiderOrders (ErrRiderOffline, ErrNotOnShift,
+// ErrRiderFull). The rider's row is locked so two quick claims can't both
+// pass the limit.
 func (r *DeliveryRepository) ClaimOrder(ctx context.Context, orderID, deliveryPersonID string) (bool, error) {
-	tag, err := r.db.Exec(ctx, `
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("failed to claim order: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	limits, err := riderLimits(ctx, tx, deliveryPersonID, true)
+	if err != nil {
+		return false, err
+	}
+	if err := limits.refusal(); err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `
 		UPDATE orders SET delivery_person_id = $1, last_updated_on = NOW()
 		WHERE id = $2 AND status = 'ready' AND delivery_person_id IS NULL`,
 		deliveryPersonID, orderID)
@@ -286,10 +303,15 @@ func (r *DeliveryRepository) ClaimOrder(ctx context.Context, orderID, deliveryPe
 	if tag.RowsAffected() == 0 {
 		return false, nil
 	}
-	_, _ = r.db.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO delivery_trace_events (id, order_id, status, actor_type, notes)
 		VALUES ($1, $2, 'accepted', 'delivery_partner', 'Order claimed by delivery partner')`,
-		GetIdToRecord("DTRC"), orderID)
+		GetIdToRecord("DTRC"), orderID); err != nil {
+		return false, fmt.Errorf("failed to claim order: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("failed to claim order: %w", err)
+	}
 	if err := r.LogRequest(ctx, deliveryPersonID, orderID, "claimed"); err != nil {
 		return true, err
 	}
