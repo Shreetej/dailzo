@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"log"
+	"strconv"
 	"time"
 
 	"dailzo/internal/api"
@@ -56,6 +57,9 @@ func (s *Server) PostDeliveryOnboarding(c *fiber.Ctx) error {
 	}
 
 	id, err := s.deliveryRepo.CreateProfile(c.Context(), profile)
+	if errors.Is(err, repository.ErrProfileExists) {
+		return response.Error(c, fiber.StatusConflict, "PROFILE_EXISTS", err.Error())
+	}
 	if err != nil {
 		return response.InternalError(c, "Failed to create delivery profile")
 	}
@@ -106,8 +110,15 @@ func (s *Server) GetDeliveryKpis(c *fiber.Ctx) error {
 // GetDeliveryAvailable handles GET /delivery/available — the real job queue:
 // ready orders with no partner assigned yet. Replaces the vendor app's
 // earlier side door of reusing the unscoped /vendor/orders list.
+//
+// The app sends where the rider is now (?lat=&lng=), so only pickups near
+// them are offered; a request from another city was offered before.
 func (s *Server) GetDeliveryAvailable(c *fiber.Ctx) error {
-	tasks, err := s.deliveryRepo.GetAvailableOrders(c.Context(), getUserIDFromContext(c))
+	var lat, lng *float64
+	if la, ln, ok := riderPosition(c.Query("lat"), c.Query("lng")); ok {
+		lat, lng = &la, &ln
+	}
+	tasks, err := s.deliveryRepo.GetAvailableOrdersNear(c.Context(), getUserIDFromContext(c), lat, lng)
 	if err != nil {
 		return response.InternalError(c, "Failed to fetch available orders")
 	}
@@ -270,14 +281,28 @@ func (s *Server) PostDeliveryLocation(c *fiber.Ctx) error {
 	}
 
 	if s.hub != nil {
-		s.hub.BroadcastLocation(&ws.LocationUpdate{
-			OrderID:   req.OrderID,
-			Lat:       req.Lat,
-			Lng:       req.Lng,
-			Status:    req.Status,
-			ETAMins:   req.ETAMins,
-			Timestamp: time.Now().UTC().Format(time.RFC3339),
-		})
+		// Every customer whose order the rider carries sees them move, not
+		// only the order open on the rider's screen.
+		orders := []string{req.OrderID}
+		if tasks, err := s.deliveryRepo.GetActiveTasks(c.Context(), userID); err != nil {
+			log.Printf("location: rider's orders: %v", err)
+		} else {
+			for _, t := range tasks {
+				if t.OrderID != req.OrderID {
+					orders = append(orders, t.OrderID)
+				}
+			}
+		}
+		for _, id := range orders {
+			s.hub.BroadcastLocation(&ws.LocationUpdate{
+				OrderID:   id,
+				Lat:       req.Lat,
+				Lng:       req.Lng,
+				Status:    req.Status,
+				ETAMins:   req.ETAMins,
+				Timestamp: time.Now().UTC().Format(time.RFC3339),
+			})
+		}
 	}
 
 	return response.Success(c, fiber.Map{"message": "Location updated"})
@@ -306,6 +331,21 @@ func (s *Server) GetDeliveryActiveTask(c *fiber.Ctx) error {
 	}
 
 	return response.Success(c, task)
+}
+
+// GetDeliveryActiveTasks handles GET /delivery/active-tasks: every order the
+// rider carries (they may carry up to repository.MaxRiderOrders).
+func (s *Server) GetDeliveryActiveTasks(c *fiber.Ctx) error {
+	userID := getUserIDFromContext(c)
+	if userID == "" {
+		return response.Unauthorized(c, "")
+	}
+	tasks, err := s.deliveryRepo.GetActiveTasks(c.Context(), userID)
+	if err != nil {
+		log.Printf("active tasks %s: %v", userID, err)
+		return response.InternalError(c, "Failed to fetch your deliveries")
+	}
+	return response.Success(c, tasks)
 }
 
 // GetDeliveryTraceOrderId handles GET /delivery/trace/{orderId}
@@ -458,7 +498,7 @@ func (s *Server) GetDeliveryDocuments(c *fiber.Ctx) error {
 		return response.Unauthorized(c, "")
 	}
 
-	documents, err := s.deliveryRepo.GetDocuments(c.Context(), userID)
+	documents, err := s.deliveryRepo.GetDocuments(c.Context(), userID, lang(c))
 	if err != nil {
 		if errors.Is(err, repository.ErrDeliveryProfileNotFound) {
 			return response.NotFound(c, "Delivery profile not found")
@@ -501,4 +541,21 @@ func (s *Server) PostDeliveryAskHandover(c *fiber.Ctx) error {
 		return response.InternalError(c, "Could not reach your fleet")
 	}
 	return response.Success(c, fiber.Map{"orders": n})
+}
+
+// riderPosition reads a latitude and longitude the app sent; ok is false
+// unless both are numbers on the map.
+func riderPosition(latQ, lngQ string) (lat, lng float64, ok bool) {
+	la, err := strconv.ParseFloat(latQ, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	ln, err := strconv.ParseFloat(lngQ, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	if la < -90 || la > 90 || ln < -180 || ln > 180 || (la == 0 && ln == 0) {
+		return 0, 0, false
+	}
+	return la, ln, true
 }

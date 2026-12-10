@@ -43,20 +43,28 @@ type DeliveryKpi struct {
 
 // Kpis computes today's earnings + lifetime completion metrics for the partner.
 func (r *DeliveryAnalyticsRepository) Kpis(ctx context.Context, partnerID string) (DeliveryKpi, error) {
-	var assigned, delivered, deliveredToday int
+	var delivered, deliveredToday int
 	err := r.db.QueryRow(ctx, `
 		SELECT
-		  count(*) FILTER (WHERE delivery_person_id = $1),
 		  count(*) FILTER (WHERE delivery_person_id = $1 AND lower(status) = 'delivered'),
 		  count(*) FILTER (WHERE delivery_person_id = $1 AND lower(status) = 'delivered'
 		                   AND order_date::date = current_date)
-		FROM orders`, partnerID).Scan(&assigned, &delivered, &deliveredToday)
+		FROM orders`, partnerID).Scan(&delivered, &deliveredToday)
 	if err != nil {
 		return DeliveryKpi{}, err
 	}
+	// Accepted: the requests the rider took, of those they took or skipped.
+	// It was delivered / assigned, so an order still on its way counted as
+	// one not accepted, and home read 0% right after a first accept.
+	var took, skipped int
+	if err := r.db.QueryRow(ctx, `
+		SELECT count(*) FILTER (WHERE action = 'claimed'), count(*) FILTER (WHERE action = 'skipped')
+		FROM rider_request_log WHERE rider_id = $1`, partnerID).Scan(&took, &skipped); err != nil {
+		return DeliveryKpi{}, fmt.Errorf("rider requests: %w", err)
+	}
 	acceptance := 100.0
-	if assigned > 0 {
-		acceptance = float64(delivered) / float64(assigned) * 100
+	if took+skipped > 0 {
+		acceptance = float64(took) / float64(took+skipped) * 100
 	}
 	onlineMinutes := delivered * avgMinutesPerTrip
 	return DeliveryKpi{

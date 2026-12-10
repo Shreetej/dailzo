@@ -29,6 +29,17 @@ const (
 // liveRefundSQL is true for a refund the customer is owed or was given.
 const liveRefundSQL = `f.status IN ('approved', 'credited', 'sending', 'sent')`
 
+// lockOrderForRefund holds the order's row until the refund is saved.
+func lockOrderForRefund(ctx context.Context, tx pgx.Tx, orderID string) error {
+	if orderID == "" {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM orders WHERE id = $1 FOR UPDATE`, orderID); err != nil {
+		return fmt.Errorf("lock order %s: %w", orderID, err)
+	}
+	return nil
+}
+
 // BankSendDays is how many working days Trdin takes to send a bank refund.
 const BankSendDays = 3
 
@@ -226,6 +237,11 @@ FROM refunds f WHERE f.id = $1 FOR UPDATE`, id).Scan(&status, &orderID, &user, &
 	}
 	if limit >= 0 && amount > limit+0.001 {
 		return fmt.Errorf("%w (%.2f)", ErrOverLimit, limit)
+	}
+	// Every refund on an order locks the order first, so two given at the
+	// same moment (here and from a complaint) can't both fit in its total.
+	if err := lockOrderForRefund(ctx, tx, orderID); err != nil {
+		return fmt.Errorf("decide refund: %w", err)
 	}
 	var given float64
 	if err := tx.QueryRow(ctx, `SELECT coalesce(sum(f.amount), 0)::float8 FROM refunds f WHERE f.order_id = $1 AND f.id <> $2 AND `+

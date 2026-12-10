@@ -5,6 +5,7 @@ import (
 	"dailzo/models"
 	"dailzo/repository"
 	"fmt"
+	"strings"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -26,6 +27,11 @@ func (c *FoodProductController) CreateFoodProduct(ctx *fiber.Ctx) error {
 
 	if foodProduct.Price < 0 || (foodProduct.PromoPrice != nil && *foodProduct.PromoPrice < 0) {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "prices can't be below zero"})
+	}
+	// type is a database enum; an item sent without one (a grocery item,
+	// say) failed with a 500. Default it as the partner app does.
+	if strings.TrimSpace(foodProduct.Type) == "" {
+		foodProduct.Type = "veg"
 	}
 	// Admins can create/manage products on any vendor's behalf; everyone else
 	// must own the target restaurant/outlet AND have cleared admin approval.

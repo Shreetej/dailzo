@@ -34,8 +34,11 @@ func (s *Server) PostAuthLogin(c *fiber.Ctx) error {
 		return response.BadRequest(c, "Email and password are required")
 	}
 
+	// Every try is counted before the password is checked, under a lock:
+	// checking first and counting after let many guesses sent at once all
+	// get past the limit. The right password clears the count.
 	email := strings.TrimSpace(*req.Email)
-	if ok, resp := s.underLimit(c, repository.ThrottleLogin, email, false); !ok {
+	if ok, resp := s.underLimit(c, repository.ThrottleLogin, email, true); !ok {
 		return resp
 	}
 
@@ -48,9 +51,6 @@ func (s *Server) PostAuthLogin(c *fiber.Ctx) error {
 		hash = []byte(user.Password)
 	}
 	if wrong := bcrypt.CompareHashAndPassword(hash, []byte(*req.Password)) != nil; wrong || !known {
-		if rerr := s.throttle.Record(c.Context(), repository.ThrottleLogin, email); rerr != nil {
-			log.Printf("login: %v", rerr)
-		}
 		return response.Unauthorized(c, "Invalid email or password")
 	}
 	if cerr := s.throttle.Clear(c.Context(), repository.ThrottleLogin, email); cerr != nil {
@@ -485,6 +485,12 @@ func (s *Server) PatchAuthFCMToken(c *fiber.Ctx) error {
 // users unable to sign out against a server that answered 404. It confirms the
 // call and stays a single place to hook token revocation onto later.
 func (s *Server) PostAuthLogout(c *fiber.Ctx) error {
+	// The phone stops getting this account's pushes.
+	if userID := getUserIDFromContext(c); userID != "" {
+		if err := s.userRepo.ClearFCMToken(c.Context(), userID); err != nil {
+			log.Printf("logout: %v", err)
+		}
+	}
 	return response.SuccessWithMessage(c, "logged out", nil)
 }
 

@@ -30,6 +30,15 @@ var statusRank = map[string]int{
 	"picked_up": 4, "in_transit": 5, "out_for_delivery": 5, "delivered": 6,
 }
 
+// ReadyRank is the rank of "ready", the last step the store takes alone.
+var ReadyRank = statusRank["ready"]
+
+// StatusRank is how far along an order status is (see statusRank).
+func StatusRank(status string) (int, bool) {
+	r, ok := statusRank[strings.ToLower(status)]
+	return r, ok
+}
+
 // CheckStatusChange decides whether a caller may move an order from one
 // status to another:
 //   - nothing moves once an order is delivered or cancelled;
@@ -105,6 +114,20 @@ type OrderSteps struct {
 	Status, PickupOTP, DeliveryOTP string
 	// HasRider: a rider has taken the order.
 	HasRider bool
+	// WaitingForCustomer: the store said items ran out and the customer
+	// hasn't answered yet (go on without them, or cancel).
+	WaitingForCustomer bool
+}
+
+// ErrWaitingForCustomer: the order can't move on while the customer is
+// deciding about items that ran out; their answer could still cancel it.
+var ErrWaitingForCustomer = errors.New("the customer hasn't answered about the items that ran out yet")
+
+// WaitBlocks reports whether moving to status must wait for the
+// customer's answer: every step from ready on does.
+func (s OrderSteps) WaitBlocks(status string) bool {
+	r, ok := statusRank[strings.ToLower(status)]
+	return s.WaitingForCustomer && ok && r >= statusRank["ready"]
 }
 
 // MaxCodeTries is how many wrong codes a rider may type for one step.
@@ -116,8 +139,9 @@ var ErrCodeLocked = errors.New("too many wrong codes for this order; call Trdin 
 func orderSteps(ctx context.Context, db *pgxpool.Pool, orderID string) (OrderSteps, error) {
 	var s OrderSteps
 	err := db.QueryRow(ctx, `SELECT lower(coalesce(status, '')), coalesce(pickup_otp, ''), coalesce(delivery_otp, ''),
-		coalesce(delivery_person_id, '') <> ''
-		FROM orders WHERE trim(id) = trim($1)`, orderID).Scan(&s.Status, &s.PickupOTP, &s.DeliveryOTP, &s.HasRider)
+		coalesce(delivery_person_id, '') <> '', stock_asked_on IS NOT NULL AND coalesce(stock_answer, '') = ''
+		FROM orders WHERE trim(id) = trim($1)`, orderID).Scan(&s.Status, &s.PickupOTP, &s.DeliveryOTP, &s.HasRider,
+		&s.WaitingForCustomer)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s, ErrOrderNotFound
 	}

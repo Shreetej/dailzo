@@ -370,8 +370,24 @@ WHERE id = $1 AND status IN ('open','investigating')`, id, amount, kind, payer, 
 	return tx.Commit(ctx)
 }
 
-// insertComplaintRefund records the money going back to the customer.
+// insertComplaintRefund records the money going back to the customer. All
+// the refunds on one order, from complaints or refund requests, add up to
+// at most what it cost: each complaint used to be checked on its own, so
+// two complaints could give back twice the order.
 func insertComplaintRefund(ctx context.Context, tx pgx.Tx, complaintID, orderID string, amount float64, actor, kind, payer string) error {
+	if err := lockOrderForRefund(ctx, tx, orderID); err != nil {
+		return fmt.Errorf("record refund: %w", err)
+	}
+	var total, given float64
+	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT total_amount FROM orders WHERE id = $1), 0)::float8,
+  coalesce((SELECT sum(f.amount) FROM refunds f WHERE f.order_id = $1 AND `+liveRefundSQL+`), 0)::float8`,
+		orderID).Scan(&total, &given); err != nil {
+		return fmt.Errorf("record refund: %w", err)
+	}
+	if total > 0 && given+amount > total+0.001 {
+		return fmt.Errorf("%w: %.2f was already refunded on this order, %.2f is left", ErrBadRefund, given,
+			math.Max(total-given, 0))
+	}
 	_, err := tx.Exec(ctx, `
 INSERT INTO refunds (id, user_id, amount, reason, status, refund_date, created_on, last_updated_on, created_by, order_id,
   origin, paid_by, payer_id, decided_by, decided_on)

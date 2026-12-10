@@ -39,6 +39,10 @@ import (
 )
 
 func main() {
+	// Order times, shifts and payout weeks are the market's wall clock, as
+	// the apps show them, whatever zone the host runs in (see db.Connect).
+	time.Local = models.MarketLocation()
+
 	// Load config and setup logger
 	cfg := config.LoadConfig()
 	log := config.SetupLogger()
@@ -172,6 +176,7 @@ func main() {
 		log.Warn().Msg("payments: mock card gateway is on (no money moves)")
 	}
 	paymentV2Controller := controllers.NewPaymentV2Controller(paymentV2Repo, paymentGateways, models.GatewayMock)
+	storefrontController.TakeOnlinePayments(len(paymentGateways) > 0)
 	adminPartnerController := controllers.NewAdminPartnerController(adminRepo)
 
 	// ─── WebSocket Hub ──────────────────────────────────────────────────
@@ -401,7 +406,12 @@ func main() {
 	v1.Get("/vendor/marketing/discounts", jwtHandler, marketingController.GetMyDiscounts)
 	v1.Get("/vendor/marketing/ads", jwtHandler, marketingController.GetMyAdCampaigns)
 	v1.Get("/orders/:order_id/out-of-stock", jwtHandler, marketingController.GetOrderOutOfStockItems)
-	v1.Post("/restaurant/:restaurant_id/outlets", jwtHandler, marketingController.CreateVendorOutlet)
+	// New outlets go through POST /vendor/outlets, which checks hours,
+	// charges and cuisines; this older route saved the body unchecked and
+	// let the caller pick the outlet's id.
+	v1.Post("/restaurant/:restaurant_id/outlets", jwtHandler, func(c *fiber.Ctx) error {
+		return response.Error(c, fiber.StatusGone, "USE_VENDOR_OUTLETS", "add outlets with POST /vendor/outlets")
+	})
 
 	// ─── Storefront (customer app) ──────────────────────────────────────
 	// Catalog browse is public; cart/orders/complaints/refunds require JWT
@@ -624,6 +634,7 @@ func main() {
 	v1.Post("/delivery/available/:orderId/claim", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.PostDeliveryAvailableClaim)
 	v1.Post("/delivery/available/:orderId/skip", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.PostDeliveryAvailableSkip)
 	v1.Get("/delivery/limits", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.GetDeliveryLimits)
+	v1.Get("/delivery/active-tasks", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.GetDeliveryActiveTasks)
 	v1.Post("/delivery/ask-handover", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.PostDeliveryAskHandover)
 	v1.Post("/delivery/orders/:orderId/arrived", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.PostDeliveryArrivedStore)
 	v1.Get("/delivery/trips", jwtHandler, middleware.DeliveryOnly(), deliveryQueue.GetDeliveryTrips)

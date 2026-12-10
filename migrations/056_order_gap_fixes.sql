@@ -59,14 +59,15 @@ CREATE TABLE IF NOT EXISTS customer_credit (
 CREATE INDEX IF NOT EXISTS idx_customer_credit_user ON customer_credit (user_id);
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS credit_used NUMERIC(10,2) NOT NULL DEFAULT 0;
 
---   * Weekly payouts: every Monday Trdin makes a statement for each store,
---     fleet and (when its fleet pays through Trdin) rider for the week
---     before, Monday to Sunday by delivery time. Admin pays by bank and
---     records the bank's reference; Hold payouts keeps one from being paid.
---     Trdin pays the fleet trips × its trip rate (set per fleet by Trdin;
---     empty = SAR 12). Each fleet pays its riders in cash itself, or through
---     Trdin: then Trdin pays each rider trips × the fleet's rider rate, their
---     tips and rewards out of the fleet's payout.
+--   * Weekly payouts: every Monday Trdin makes a statement for each store
+--     and fleet for the week before, Monday to Sunday by delivery time.
+--     Admin pays by bank and records the bank's reference; Hold payouts
+--     keeps one from being paid. Trdin pays the fleet trips × its trip rate
+--     (set per fleet by Trdin; empty = SAR 12), one payment for all its
+--     riders; Trdin never pays riders. Each fleet pays its riders itself:
+--     in cash its own way, or "through Trdin", where Trdin works out each
+--     rider's share (trips × the fleet's rider rate, tips, rewards) and
+--     shows it to the fleet and the rider.
 ALTER TABLE delivery_vendor_profiles ADD COLUMN IF NOT EXISTS trip_rate       NUMERIC(10,2);
 ALTER TABLE delivery_vendor_profiles ADD COLUMN IF NOT EXISTS rider_payout    VARCHAR(10) NOT NULL DEFAULT 'cash';
 ALTER TABLE delivery_vendor_profiles ADD COLUMN IF NOT EXISTS rider_trip_rate NUMERIC(10,2);

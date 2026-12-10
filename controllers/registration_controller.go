@@ -4,6 +4,7 @@ import (
 	"dailzo/pkg/response"
 	"dailzo/repository"
 	"errors"
+	"log"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -129,7 +130,29 @@ func (c *RegistrationController) GetMyRestaurant(ctx *fiber.Ctx) error {
 	if err != nil {
 		return response.NotFound(ctx, "no restaurant registered for this account yet")
 	}
+	id, _ := payload["id"].(string)
+	if err := c.withLiveOutlets(ctx, payload, id); err != nil {
+		return response.InternalError(ctx, "could not load outlets")
+	}
 	return ctx.JSON(payload)
+}
+
+// withLiveOutlets puts the outlets as they are now in place of the copy
+// saved when the restaurant joined: the Outlets screen edits vendor_outlets
+// (hours, address, open switch), never that copy.
+func (c *RegistrationController) withLiveOutlets(ctx *fiber.Ctx, payload map[string]interface{}, restaurantID string) error {
+	if restaurantID == "" {
+		return nil
+	}
+	outlets, err := c.repo.GetVendorOutlets(ctx.Context(), restaurantID)
+	if err != nil {
+		log.Printf("live outlets of %s: %v", restaurantID, err)
+		return err
+	}
+	if len(outlets) > 0 {
+		payload["outlets"] = outlets
+	}
+	return nil
 }
 
 // GET /restaurant/:restaurant_id
@@ -143,6 +166,9 @@ func (c *RegistrationController) GetRestaurantData(ctx *fiber.Ctx) error {
 	payload, err := c.repo.GetRegistration(ctx.Context(), restaurantID, userID)
 	if err != nil {
 		return response.NotFound(ctx, "registration not found")
+	}
+	if err := c.withLiveOutlets(ctx, payload, restaurantID); err != nil {
+		return response.InternalError(ctx, "could not load outlets")
 	}
 	return ctx.JSON(payload)
 }

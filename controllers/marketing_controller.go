@@ -251,32 +251,3 @@ func (c *MarketingController) orderAccess(ctx *fiber.Ctx, orderID string, seller
 	}
 	return false, response.Forbidden(ctx, "this isn't your order")
 }
-
-// POST /restaurant/:restaurant_id/outlets
-func (c *MarketingController) CreateVendorOutlet(ctx *fiber.Ctx) error {
-	restaurantID := ctx.Params("restaurant_id")
-	if restaurantID == "" {
-		return response.BadRequest(ctx, "restaurant id is required")
-	}
-	userID, _ := ctx.Locals("user_id").(string)
-	owned, err := c.regRepo.IsRegistrationOwner(ctx.Context(), restaurantID, userID)
-	if err != nil {
-		return response.InternalError(ctx, "could not verify ownership")
-	}
-	if !owned {
-		return response.Forbidden(ctx, "not your restaurant")
-	}
-
-	var outlet models.VendorOutlet
-	if err := ctx.BodyParser(&outlet); err != nil {
-		return response.BadRequest(ctx, "invalid input")
-	}
-	outlet.RestaurantID = restaurantID
-	outlet.IsActive = true
-
-	created, err := c.repo.CreateVendorOutlet(ctx.Context(), outlet)
-	if err != nil {
-		return response.InternalError(ctx, "could not create outlet")
-	}
-	return response.Created(ctx, created)
-}

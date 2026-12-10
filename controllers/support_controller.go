@@ -736,8 +736,27 @@ func (c *SupportController) claimErr(ctx *fiber.Ctx, err error) error {
 	return response.InternalError(ctx, "Could not update the chat")
 }
 
+// adminChat answers 403 when a chat sent to Trdin admin is touched by
+// someone else: agents could take and close it, so admin never saw it.
+func (c *SupportController) adminChat(ctx *fiber.Ctx, id string) (bool, error) {
+	if t, _ := ctx.Locals("user_type").(string); t == "admin" {
+		return false, nil
+	}
+	conv, err := c.repo.Conversation(ctx.Context(), id)
+	if err != nil {
+		return true, c.claimErr(ctx, err)
+	}
+	if conv.NeedsAdmin {
+		return true, response.Error(ctx, fiber.StatusForbidden, "WITH_ADMIN", "This chat was sent to Trdin admin")
+	}
+	return false, nil
+}
+
 // POST /admin/support/chats/:id/claim
 func (c *SupportController) AgentClaim(ctx *fiber.Ctx) error {
+	if stop, err := c.adminChat(ctx, ctx.Params("id")); stop {
+		return err
+	}
 	if err := c.repo.Claim(ctx.Context(), ctx.Params("id"), userID(ctx)); err != nil {
 		return c.claimErr(ctx, err)
 	}
@@ -753,7 +772,13 @@ func (c *SupportController) AgentReply(ctx *fiber.Ctx) error {
 	if err := ctx.BodyParser(&body); err != nil || strings.TrimSpace(body.Text) == "" {
 		return response.BadRequest(ctx, "text is required")
 	}
+	if len([]rune(strings.TrimSpace(body.Text))) > 1000 {
+		return response.BadRequest(ctx, "Write a message of up to 1000 characters")
+	}
 	id, agent := ctx.Params("id"), userID(ctx)
+	if stop, err := c.adminChat(ctx, id); stop {
+		return err
+	}
 	if err := c.repo.Claim(ctx.Context(), id, agent); err != nil {
 		return c.claimErr(ctx, err)
 	}
@@ -774,6 +799,9 @@ func (c *SupportController) AgentResolve(ctx *fiber.Ctx) error {
 	}
 	_ = ctx.BodyParser(&body)
 	id, agent := ctx.Params("id"), userID(ctx)
+	if stop, err := c.adminChat(ctx, id); stop {
+		return err
+	}
 	if err := c.repo.Resolve(ctx.Context(), id, agent, strings.TrimSpace(body.Note)); err != nil {
 		return c.claimErr(ctx, err)
 	}

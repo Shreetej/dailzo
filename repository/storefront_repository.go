@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"dailzo/models"
+	"dailzo/pkg/market"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -296,7 +297,7 @@ func (r *StorefrontRepository) GetCart(ctx context.Context, userID, cartType str
 		FROM cart_items ci
 		JOIN food_products fp ON fp.id = ci.product_id
 		LEFT JOIN restaurants rs ON rs.id = fp.restaurant_id
-		LEFT JOIN product_variants pv ON pv.id = ci.variant_id
+		LEFT JOIN product_variants pv ON pv.id = ci.variant_id AND pv.product_id = ci.product_id AND pv.is_active
 		LEFT JOIN LATERAL (
 		    SELECT jsonb_agg(jsonb_build_object(
 		               'id', po.id, 'label', po.label,
@@ -351,6 +352,28 @@ func (r *StorefrontRepository) otherCartRestaurant(ctx context.Context, userID, 
 	return name, nil
 }
 
+// linesType is "food" or "grocery" when every cart line is of that type,
+// and "mixed" when they differ.
+func linesType(cart []map[string]any) string {
+	kind := ""
+	for _, line := range cart {
+		t := strings.TrimSpace(strVal(line["line_type"]))
+		switch {
+		case kind == "":
+			kind = t
+		case t != kind:
+			return "mixed"
+		}
+	}
+	if kind != "food" && kind != "grocery" {
+		return "mixed"
+	}
+	return kind
+}
+
+// ErrBadVariant: the variant isn't one of the product's own, offered now.
+var ErrBadVariant = errors.New("this option isn't available for the product")
+
 // AddCartItem upserts a line. Two lines for the same product with different
 // option selections are different lines, so the selection participates in the
 // conflict key alongside (user, type, product, variant).
@@ -402,6 +425,19 @@ func (r *StorefrontRepository) AddCartItem(
 		}
 	}
 
+	// A size or pack must be one of this product's own, still offered: a
+	// variant of some other product used to set this one's price.
+	if variantID != "" {
+		var ok bool
+		if err := r.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM product_variants
+			WHERE id = $1 AND trim(product_id) = trim($2) AND is_active)`, variantID, productID).Scan(&ok); err != nil {
+			return "", fmt.Errorf("read variant: %w", err)
+		}
+		if !ok {
+			return "", ErrBadVariant
+		}
+	}
+
 	if cartType == "food" {
 		if other, err := r.otherCartRestaurant(ctx, userID, productID); err != nil {
 			return "", err
@@ -414,7 +450,7 @@ func (r *StorefrontRepository) AddCartItem(
 		INSERT INTO cart_items (id, user_id, cart_type, product_id, variant_id, quantity, selected_option_ids, added_on, last_updated_on)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
 		ON CONFLICT (user_id, cart_type, product_id, COALESCE(variant_id, ''::bpchar), md5(selected_option_ids::text))
-		DO UPDATE SET quantity = cart_items.quantity + EXCLUDED.quantity,
+		DO UPDATE SET quantity = least(cart_items.quantity + EXCLUDED.quantity, 99),
 		              last_updated_on = EXCLUDED.last_updated_on`,
 		id, userID, cartType, productID, variant, qty, optionsJSON, time.Now())
 	return id, err
@@ -542,7 +578,7 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 	// order landed attributable to nobody and no grocery vendor could list
 	// their own orders.
 	rows, err := tx.Query(ctx, `
-		SELECT ci.product_id, ci.variant_id, ci.quantity,
+		SELECT ci.product_id, ci.variant_id, ci.quantity, ci.cart_type AS line_type,
 		       fp.name, fp.image_url, fp.price::float8 AS price,
 		       fp.promo_price::float8 AS promo_price, fp.is_promo,
 		       fp.outlet_id, fp.restaurant_id, coalesce(rs.name, '') AS restaurant_name,
@@ -553,7 +589,7 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 		FROM cart_items ci
 		JOIN food_products fp ON fp.id = ci.product_id
 		LEFT JOIN restaurants rs ON rs.id = fp.restaurant_id
-		LEFT JOIN product_variants pv ON pv.id = ci.variant_id
+		LEFT JOIN product_variants pv ON pv.id = ci.variant_id AND pv.product_id = ci.product_id AND pv.is_active
 		-- Price the customer's choices HERE, from product_options, rather than
 		-- trusting anything the client sends. The uplift was previously lost
 		-- entirely, so a customised line was billed at its base price.
@@ -697,8 +733,9 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 	if tip < 0 || tip > MaxTip || math.IsNaN(tip) {
 		return nil, ErrBadTip
 	}
-	regionCode, _ := meta["region_code"].(string)
-	billingCfg, err := r.billing.GetBillingConfig(ctx, regionCode)
+	// Priced with the live market's fees and VAT, whatever region the app
+	// sends: a region with no VAT used to make the order tax-free.
+	billingCfg, err := r.billing.GetBillingConfig(ctx, market.Live().Code)
 	if err != nil {
 		return nil, fmt.Errorf("failed to price order: %w", err)
 	}
@@ -767,6 +804,13 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 		dropLat, dropLng = &la, &ln
 	}
 
+	// The apps send every cart as "mixed". The order keeps what it really
+	// holds, so the customer's grocery orders are filed as groceries.
+	orderType := cartType
+	if mixed {
+		orderType = linesType(cart)
+	}
+
 	_, err = tx.Exec(ctx, `
 		INSERT INTO orders (id, user_id, restaurant_id, outlet_id, status, delivery_status, total_amount,
 		                    order_date, cart_type, items, customer_name, restaurant_name,
@@ -774,7 +818,7 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 		                    tax_amount, image_path, delivery_otp, pickup_otp, estimated_delivery_time,
 		                    discount_amount, coupon_code, created_on, last_updated_on, drop_lat, drop_lng)
 		VALUES ($1,$2,$3,$20,'pending',$23,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$21,$22,$5,$5,$24,$25)`,
-		orderID, userID, nullIfEmpty(restaurantID), total, now, cartType, string(itemsJSON),
+		orderID, userID, nullIfEmpty(restaurantID), total, now, orderType, string(itemsJSON),
 		strVal(meta["customer_name"]), restaurantName, strVal(meta["delivery_address"]),
 		strVal(meta["payment_method"]), tip, subtotal, deliveryFee, tax, firstImage, deliveryOTP, pickupOTP,
 		estimatedDeliveryTime, nullIfEmpty(cartOutletID), quote.Discount, nullIfEmpty(coupon.Code),
@@ -791,13 +835,15 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 		}
 	}
 
-	// decrement stock best-effort (only for products that track stock)
+	// Take the ordered amounts off the stock (only products that count it).
 	for _, line := range cart {
 		pid, _ := line["product_id"].(string)
 		qty := toInt(line["quantity"])
-		_, _ = tx.Exec(ctx,
+		if _, err := tx.Exec(ctx,
 			`UPDATE food_products SET stock_quantity = GREATEST(stock_quantity - $2, 0)
-			 WHERE id = $1 AND stock_quantity IS NOT NULL`, pid, qty)
+			 WHERE id = $1 AND stock_quantity IS NOT NULL`, pid, qty); err != nil {
+			return nil, fmt.Errorf("update stock of %s: %w", pid, err)
+		}
 	}
 
 	// Clear exactly what was just ordered — both types for a mixed order.
@@ -835,7 +881,13 @@ func (r *StorefrontRepository) GetMyOrders(ctx context.Context, userID string) (
 		       delivery_address, payment_method, image_path, delivery_otp,
 		       estimated_delivery_time, accepted_at, cancel_asked_on, cancel_reason,
 		       stock_asked_on, stock_items, stock_new_total::float8 AS stock_new_total, stock_answer, removed_items,
-		       credit_used::float8 AS credit_used
+		       credit_used::float8 AS credit_used,
+		       -- The customer's own stars, so the app stops asking for a rating
+		       -- that was already given.
+		       (SELECT rt.rating::float8 FROM ratings rt WHERE rt.order_id = orders.id AND rt.entity_type = 'delivery'
+		        LIMIT 1) AS delivery_rating,
+		       (SELECT rt.rating::float8 FROM ratings rt WHERE rt.order_id = orders.id AND rt.entity_type = 'restaurant'
+		        LIMIT 1) AS food_rating
 		FROM orders
 		WHERE user_id = $1
 		ORDER BY order_date DESC NULLS LAST LIMIT 100`, userID)
@@ -863,7 +915,19 @@ const orderSelectColumns = `
 		       delivery_fee::float8 AS delivery_fee, tax_amount::float8 AS tax_amount,
 		       tip::float8 AS tip, order_date, cart_type, items, customer_name,
 		       delivery_address, payment_method, image_path, pickup_otp,
-		       prep_minutes, accepted_at`
+		       prep_minutes, accepted_at,
+		       -- Who is collecting the order and how far they are, so the
+		       -- store's card stops saying "a rider will be assigned soon"
+		       -- once one has taken it or is standing at the counter.
+		       (SELECT coalesce(nullif(trim(dp.name), ''), nullif(trim(concat_ws(' ', u.first_name, u.last_name)), ''))
+		          FROM users u LEFT JOIN delivery_profiles dp ON dp.user_id = u.id
+		         WHERE u.id = o.delivery_person_id LIMIT 1) AS rider_name,
+		       CASE
+		         WHEN o.delivery_person_id IS NULL OR o.status <> 'ready' THEN NULL
+		         WHEN EXISTS (SELECT 1 FROM delivery_trace_events e
+		                       WHERE e.order_id = o.id AND e.status = '` + StoreArrivalStatus + `') THEN 'reached_restaurant'
+		         ELSE 'on_the_way_to_collect'
+		       END AS rider_stage`
 
 // GetVendorOrders lists orders belonging to one vendor. scope is the caller's
 // own businesses/outlets and is always applied; outletID, when given, narrows
@@ -981,7 +1045,7 @@ func restrictItemsToScope(order map[string]any, scope VendorScope) {
 
 // GetAllOrders is the unscoped read, kept for admin/platform callers.
 func (r *StorefrontRepository) GetAllOrders(ctx context.Context, status, outletID string) ([]map[string]any, error) {
-	query := orderSelectColumns + ` FROM orders`
+	query := orderSelectColumns + ` FROM orders o`
 	conditions := []string{}
 	args := []any{}
 	if status != "" {
@@ -1169,16 +1233,37 @@ func (r *StorefrontRepository) UpdateOrderStatus(ctx context.Context, orderID, f
 }
 
 func (r *StorefrontRepository) GetOrder(ctx context.Context, orderID string) (map[string]any, error) {
+	// The map points come with it: the store's pin, the customer's pin and,
+	// while a rider has the order, where the rider last was if that was in
+	// the last few minutes. The tracking screen used to make all three up.
 	rows, err := r.db.Query(ctx, `
-		SELECT id, user_id, restaurant_id, restaurant_name, status, delivery_status,
-		       total_amount::float8 AS total_amount, subtotal::float8 AS subtotal,
-		       delivery_fee::float8 AS delivery_fee, tax_amount::float8 AS tax_amount,
-		       tip::float8 AS tip, order_date, cart_type, items, customer_name,
-		       delivery_address, payment_method, image_path, delivery_otp, pickup_otp,
-		       estimated_delivery_time, accepted_at, cancel_asked_on, cancel_reason,
-		       stock_asked_on, stock_items, stock_new_total::float8 AS stock_new_total, stock_answer, removed_items,
-		       credit_used::float8 AS credit_used
-		FROM orders WHERE id = $1`, orderID)
+		SELECT o.id, o.user_id, o.restaurant_id, o.restaurant_name, o.status, o.delivery_status,
+		       o.total_amount::float8 AS total_amount, o.subtotal::float8 AS subtotal,
+		       o.delivery_fee::float8 AS delivery_fee, o.tax_amount::float8 AS tax_amount,
+		       o.tip::float8 AS tip, o.order_date, o.cart_type, o.items, o.customer_name,
+		       o.delivery_address, o.payment_method, o.image_path, o.delivery_otp, o.pickup_otp,
+		       o.estimated_delivery_time, o.accepted_at, o.cancel_asked_on, o.cancel_reason,
+		       o.stock_asked_on, o.stock_items, o.stock_new_total::float8 AS stock_new_total, o.stock_answer, o.removed_items,
+		       o.credit_used::float8 AS credit_used,
+		       coalesce(p.lat, g.latitude::float8) AS store_lat, coalesce(p.lng, g.longitude::float8) AS store_lng,
+		       o.drop_lat, o.drop_lng,
+		       d.current_lat::float8 AS rider_lat, d.current_lng::float8 AS rider_lng
+		FROM orders o
+		LEFT JOIN LATERAL (
+		  SELECT CASE WHEN v.address->>'latitude' ~ '^\s*-?[0-9]+(\.[0-9]+)?\s*$' THEN (v.address->>'latitude')::float8 END AS lat,
+		         CASE WHEN v.address->>'longitude' ~ '^\s*-?[0-9]+(\.[0-9]+)?\s*$' THEN (v.address->>'longitude')::float8 END AS lng
+		  FROM vendor_outlets v
+		  WHERE v.id = o.outlet_id OR v.restaurant_id = coalesce(o.restaurant_id, o.outlet_id)
+		  ORDER BY (v.id = o.outlet_id) DESC, v.is_active DESC, v.created_on
+		  LIMIT 1) p ON true
+		LEFT JOIN grocery_profiles g ON g.id = o.outlet_id AND o.restaurant_id IS NULL
+		LEFT JOIN LATERAL (
+		  SELECT dp.current_lat, dp.current_lng FROM delivery_profiles dp
+		  WHERE dp.user_id = o.delivery_person_id AND o.status NOT IN ('delivered', 'cancelled')
+		    AND dp.current_lat IS NOT NULL AND dp.current_lng IS NOT NULL
+		    AND dp.last_location_update >= localtimestamp - interval '5 minutes'
+		  LIMIT 1) d ON true
+		WHERE o.id = $1`, orderID)
 	if err != nil {
 		return nil, err
 	}
@@ -1457,7 +1542,9 @@ func (r *StorefrontRepository) QuoteCart(
 	tip float64,
 	couponCode string,
 ) (CartQuote, error) {
-	cfg, err := r.billing.GetBillingConfig(ctx, regionCode)
+	// The live market's fees, as Checkout charges them; regionCode is the
+	// app's setting and doesn't change the price.
+	cfg, err := r.billing.GetBillingConfig(ctx, market.Live().Code)
 	if err != nil {
 		return CartQuote{}, err
 	}
@@ -1521,6 +1608,12 @@ type QuoteLine struct {
 // The client only says WHICH products and how many; every price still comes
 // from the database here (base/promo price, option deltas), and fees and VAT
 // still come from the billing policy, so this is not client-supplied pricing.
+// MaxQuoteLines is the most lines one quote prices.
+const MaxQuoteLines = 100
+
+// ErrTooManyLines: a quote asked for more than MaxQuoteLines lines.
+var ErrTooManyLines = fmt.Errorf("at most %d lines", MaxQuoteLines)
+
 func (r *StorefrontRepository) QuoteLines(
 	ctx context.Context,
 	cartType, regionCode string,
@@ -1528,7 +1621,11 @@ func (r *StorefrontRepository) QuoteLines(
 	couponCode string,
 	lines []QuoteLine,
 ) (CartQuote, error) {
-	cfg, err := r.billing.GetBillingConfig(ctx, regionCode)
+	// Each line is a query, and anyone may ask.
+	if len(lines) > MaxQuoteLines {
+		return CartQuote{}, ErrTooManyLines
+	}
+	cfg, err := r.billing.GetBillingConfig(ctx, market.Live().Code)
 	if err != nil {
 		return CartQuote{}, err
 	}

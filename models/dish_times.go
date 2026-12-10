@@ -229,16 +229,21 @@ var (
 	marketLoc     *time.Location
 )
 
+// MarketZone is the market's time zone name: MARKET_TIMEZONE, or
+// Asia/Riyadh.
+func MarketZone() string {
+	if name := strings.TrimSpace(os.Getenv("MARKET_TIMEZONE")); name != "" {
+		return name
+	}
+	return "Asia/Riyadh"
+}
+
 // MarketLocation is the time zone dish times are written in: MARKET_TIMEZONE,
 // or Asia/Riyadh (the zone the payout reconciliation already runs in).
 // Outlets don't store a zone of their own yet.
 func MarketLocation() *time.Location {
 	marketLocOnce.Do(func() {
-		name := strings.TrimSpace(os.Getenv("MARKET_TIMEZONE"))
-		if name == "" {
-			name = "Asia/Riyadh"
-		}
-		loc, err := time.LoadLocation(name)
+		loc, err := time.LoadLocation(MarketZone())
 		if err != nil {
 			loc = time.FixedZone("AST", 3*60*60)
 		}

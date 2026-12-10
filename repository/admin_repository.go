@@ -328,7 +328,7 @@ func (r *AdminRepository) GetPartners(ctx context.Context) ([]models.Partner, er
 		SELECT r.id, 'restaurant' as type, r.name, coalesce(r.phone_number, ''), coalesce(r.email, ''), '' as city,
 			CASE WHEN r.is_active THEN 'active' ELSE 'inactive' END as status,
 			r.kyc_status, coalesce(r.rating, 0),
-			(SELECT count(*) FROM orders o WHERE o.restaurant_id = r.id AND o.cart_type = 'food')::int,
+			(SELECT count(*) FROM orders o WHERE o.restaurant_id = r.id)::int,
 			0 as total_trips, r.created_on
 		FROM restaurants r
 		ORDER BY r.created_on DESC`
@@ -636,16 +636,14 @@ SELECT
 // arg) that scopes the orders table to one partner. delivery_vendor and
 // delivery (individual rider) both resolve through delivery_profiles since
 // orders.delivery_person_id references users.id, not delivery_profiles.id.
-// Known limitation: grocery orders currently never get their restaurant_id
-// populated at checkout (a pre-existing bug in storefront_repository.go's
-// order creation, outside this change's scope), so grocery performance will
-// read zero orders until that's fixed — the query itself is correct.
+// An order names its restaurant in restaurant_id and its grocery store in
+// outlet_id; the cart type isn't used, as the apps send "mixed".
 func ordersFilterForPartner(partnerType string) (whereClause string, ok bool) {
 	switch partnerType {
 	case "restaurant":
-		return `restaurant_id = $1 AND cart_type = 'food'`, true
+		return `restaurant_id = $1`, true
 	case "grocery":
-		return `restaurant_id = $1 AND cart_type = 'grocery'`, true
+		return `outlet_id = $1 AND restaurant_id IS NULL`, true
 	case "delivery_vendor":
 		return `delivery_person_id IN (SELECT user_id FROM delivery_profiles WHERE vendor_id = $1)`, true
 	case "delivery":

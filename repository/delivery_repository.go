@@ -3,6 +3,8 @@ package repository
 import (
 	"context"
 	"dailzo/models"
+	"dailzo/pkg/market"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -28,15 +30,19 @@ func NewDeliveryRepository(db *pgxpool.Pool) *DeliveryRepository {
 	return &DeliveryRepository{db: db}
 }
 
-// CreateProfile creates a new delivery partner profile
+// CreateProfile creates a new delivery partner profile, switched off until
+// their fleet or Trdin approves it (the column defaults to on, so a rider
+// who signed themselves up could take orders straight away).
 func (r *DeliveryRepository) CreateProfile(ctx context.Context, profile *models.DeliveryProfileCreate) (string, error) {
 	id := GetIdToRecord("DLVR")
 	query := `
 		INSERT INTO delivery_profiles (
 			id, user_id, name, phone, city, vehicle_type, vehicle_number,
-			license_number, kyc_status, rating, total_trips, is_online,
+			license_number, kyc_status, rating, total_trips, is_online, is_active,
 			created_on, last_updated_on
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', 0.0, 0, false, $9, $9)
+		)
+		SELECT $1, $2, $3, $4, $5, $6, $7, $8, 'pending', 0.0, 0, false, false, $9, $9
+		WHERE NOT EXISTS (SELECT 1 FROM delivery_profiles WHERE user_id = $2)
 		RETURNING id`
 
 	now := time.Now()
@@ -44,12 +50,17 @@ func (r *DeliveryRepository) CreateProfile(ctx context.Context, profile *models.
 		id, profile.UserID, profile.Name, profile.Phone, profile.City,
 		profile.VehicleType, profile.VehicleNumber, profile.LicenseNumber, now,
 	).Scan(&id)
-
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrProfileExists
+	}
 	if err != nil {
 		return "", fmt.Errorf("failed to create delivery profile: %w", err)
 	}
 	return id, nil
 }
+
+// ErrProfileExists: the user already has a rider profile.
+var ErrProfileExists = errors.New("you already have a rider profile")
 
 // GetProfileByUserID gets delivery profile by user ID
 func (r *DeliveryRepository) GetProfileByUserID(ctx context.Context, userID string) (*models.DeliveryProfile, error) {
@@ -159,50 +170,68 @@ func (r *DeliveryRepository) GetDailyKpis(ctx context.Context, userID string, da
 	return &kpi, nil
 }
 
-// GetActiveTask gets the current active delivery task for a partner
+// GetActiveTask gets the delivery a partner last worked on, for app
+// versions that show one at a time; GetActiveTasks has all of them.
 func (r *DeliveryRepository) GetActiveTask(ctx context.Context, userID string) (*models.DeliveryTask, error) {
-	profile, err := r.GetProfileByUserID(ctx, userID)
-	if err != nil {
+	tasks, err := r.GetActiveTasks(ctx, userID)
+	if err != nil || len(tasks) == 0 {
 		return nil, err
 	}
+	return &tasks[0], nil
+}
 
-	// Derive the active task directly from the assigned order — this is the
-	// authoritative source (orders.status is what vendor/delivery/customer all
-	// read) and avoids null-scan fragility in the delivery_tasks table.
-	// orders.delivery_person_id is a users(id) FK (confirmed against the live
-	// schema: orders_delivery_person_id_fkey references users, not
-	// delivery_profiles) — so this filters on userID, not profile.ID, which
-	// are different values for any profile created via CreateProfile's "DLVR"
-	// id scheme.
-	var orderID, status, restaurantName, deliveryAddr string
-	var assignedAt time.Time
-	var cashDue float64
-	err = r.db.QueryRow(ctx, `
+// GetActiveTasks lists the orders a partner carries (at most MaxRiderOrders),
+// the one last worked on first.
+func (r *DeliveryRepository) GetActiveTasks(ctx context.Context, userID string) ([]models.DeliveryTask, error) {
+	var profileID string
+	err := r.db.QueryRow(ctx, `SELECT id FROM delivery_profiles WHERE user_id = $1`, userID).Scan(&profileID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrDeliveryProfileNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get delivery profile: %w", err)
+	}
+
+	// In the order the rider took them, which doesn't change: by last change
+	// the rider's main card swapped whenever the other store updated its
+	// order, closing whatever the rider had open on it.
+	// Derived from the assigned orders — the authoritative source
+	// (orders.status is what vendor/delivery/customer all read) — rather
+	// than the largely-unpopulated delivery_tasks table.
+	// orders.delivery_person_id is a users(id) FK, so this filters on
+	// userID, not profile.ID (different values for "DLVR" profile ids).
+	rows, err := r.db.Query(ctx, `
 		SELECT id, status, COALESCE(restaurant_name,''), COALESCE(delivery_address,''),
 		       COALESCE(last_updated_on, order_date, NOW()),
 		       COALESCE((SELECT sum(p.amount) FROM payments p WHERE p.order_id = orders.id
-		                 AND p.is_cod AND p.status = 'cod_pending'), 0)::float8
+		                 AND p.is_cod AND p.status = 'cod_pending'), 0)::float8,
+		       (SELECT min(e.timestamp) FROM delivery_trace_events e
+		        WHERE e.order_id = orders.id AND e.status = $2 AND e.actor_id = $1)
 		FROM orders
 		WHERE delivery_person_id = $1 AND status NOT IN ('delivered','cancelled')
-		ORDER BY last_updated_on DESC NULLS LAST
-		LIMIT 1`, userID).Scan(&orderID, &status, &restaurantName, &deliveryAddr, &assignedAt, &cashDue)
-	if err == pgx.ErrNoRows {
-		return nil, nil // No active task
-	}
+		ORDER BY rider_assigned_on NULLS LAST, order_date, id
+		LIMIT 10`, userID, StoreArrivalStatus)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get active task: %w", err)
+		return nil, fmt.Errorf("failed to get active tasks: %w", err)
 	}
-	return &models.DeliveryTask{
-		OrderID:          orderID,
-		DeliveryPersonID: profile.ID,
-		Status:           status,
-		ETAMins:          25,
-		PickupPoint:      restaurantName,
-		DropPoint:        deliveryAddr,
-		AssignedAt:       assignedAt,
-		CashDue:          cashDue,
-	}, nil
+	defer rows.Close()
+	tasks := []models.DeliveryTask{}
+	for rows.Next() {
+		t := models.DeliveryTask{DeliveryPersonID: profileID, ETAMins: 25}
+		if err := rows.Scan(&t.OrderID, &t.Status, &t.PickupPoint, &t.DropPoint, &t.AssignedAt, &t.CashDue, &t.ArrivedAt); err != nil {
+			return nil, fmt.Errorf("failed to read active task: %w", err)
+		}
+		tasks = append(tasks, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read active tasks: %w", err)
+	}
+	return tasks, nil
 }
+
+// riderPickupRadiusKm is how far from a rider a pickup can be and still be
+// offered to them.
+const riderPickupRadiusKm = 10.0
 
 // GetAvailableOrders lists ready orders with no delivery partner assigned yet
 // — the real job pool for delivery partners. Replaces the earlier side door
@@ -215,6 +244,21 @@ func (r *DeliveryRepository) GetActiveTask(ctx context.Context, userID string) (
 // restaurant outlet's pin; the customer's pin given at checkout) and the
 // distance between them.
 func (r *DeliveryRepository) GetAvailableOrders(ctx context.Context, riderUserID string) ([]models.DeliveryTask, error) {
+	return r.GetAvailableOrdersNear(ctx, riderUserID, nil, nil)
+}
+
+// GetAvailableOrdersNear is GetAvailableOrders for a rider at lat, lng (as
+// their app says now); without them, where the rider last reported being.
+// Only pickups within riderPickupRadiusKm of that are offered.
+func (r *DeliveryRepository) GetAvailableOrdersNear(ctx context.Context, riderUserID string, lat, lng *float64) ([]models.DeliveryTask, error) {
+	riderLat, riderLng := lat, lng
+	if riderLat == nil || riderLng == nil {
+		if err := r.db.QueryRow(ctx, `
+			SELECT current_lat::float8, current_lng::float8 FROM delivery_profiles WHERE user_id = $1`,
+			riderUserID).Scan(&riderLat, &riderLng); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("failed to read rider location: %w", err)
+		}
+	}
 	rows, err := r.db.Query(ctx, `
 		SELECT o.id, COALESCE(o.restaurant_name,''), COALESCE(o.delivery_address,''), o.order_date,
 		       p.lat, p.lng, o.drop_lat, o.drop_lng
@@ -265,6 +309,12 @@ func (r *DeliveryRepository) GetAvailableOrders(ctx context.Context, riderUserID
 		}
 		if task.PickupLat != nil && task.DropoffLat != nil {
 			task.DistanceKm = distanceKm(*task.PickupLat, *task.PickupLng, *task.DropoffLat, *task.DropoffLng)
+		}
+		// A pickup far from the rider (another city, or country) isn't
+		// theirs to take. Unknown on either side: offered, as before.
+		if riderLat != nil && riderLng != nil && task.PickupLat != nil &&
+			distanceKm(*riderLat, *riderLng, *task.PickupLat, *task.PickupLng) > riderPickupRadiusKm {
+			continue
 		}
 		tasks = append(tasks, task)
 	}
@@ -561,7 +611,7 @@ func (r *DeliveryRepository) GetShifts(ctx context.Context) ([]models.DeliverySh
 func (r *DeliveryRepository) UpdateLocation(ctx context.Context, userID string, lat, lng float64) error {
 	query := `
 		UPDATE delivery_profiles
-		SET current_lat = $1::float8, current_lng = $2::float8, last_location_update = $3,
+		SET current_lat = $1::float8, current_lng = $2::float8, last_location_update = localtimestamp,
 		    last_moved_on = CASE
 		      WHEN current_lat IS NULL OR current_lng IS NULL OR last_moved_on IS NULL
 		        OR 2 * 6371000 * asin(least(1, sqrt(
@@ -569,9 +619,9 @@ func (r *DeliveryRepository) UpdateLocation(ctx context.Context, userID string, 
 		             + cos(radians(current_lat::float8)) * cos(radians($1::float8))
 		               * power(sin(radians($2::float8 - current_lng::float8) / 2), 2)))) > 50
 		      THEN localtimestamp ELSE last_moved_on END
-		WHERE user_id = $4`
+		WHERE user_id = $3`
 
-	_, err := r.db.Exec(ctx, query, lat, lng, time.Now(), userID)
+	_, err := r.db.Exec(ctx, query, lat, lng, userID)
 	if err != nil {
 		return fmt.Errorf("failed to update location: %w", err)
 	}
@@ -637,38 +687,56 @@ func (r *DeliveryRepository) GetVehicle(ctx context.Context, userID string) (*mo
 	}
 
 	return &models.DeliveryVehicle{
-		Type:            profile.VehicleType,
-		Number:          profile.VehicleNumber,
-		RCStatus:        docStatus,
-		InsuranceStatus: docStatus,
+		Type:     profile.VehicleType,
+		Number:   profile.VehicleNumber,
+		RCStatus: docStatus,
+		// Riders aren't asked for insurance when they join, so there's no
+		// status to give; it used to copy the vehicle's and show "Verified".
+		InsuranceStatus: "",
 	}, nil
 }
 
-// GetDocuments returns the rider's KYC checklist for GET /delivery/documents,
-// derived from the onboarding fields the same way grocery documents are: a
-// document counts as uploaded once its field was filled in, verified once the
-// profile's KYC passed, missing otherwise.
-func (r *DeliveryRepository) GetDocuments(ctx context.Context, userID string) ([]models.DeliveryDocument, error) {
+// GetDocuments returns the rider's documents for GET /delivery/documents:
+// the ones their country asks riders for, named in lang, each uploaded once
+// its file is in kyc_documents (verified once their KYC passed), missing
+// otherwise. It used to derive them from other fields under fixed English
+// names ("Vehicle RC" from the plate, "Identity Proof" from the phone), so
+// a rider saw documents they were never asked for.
+func (r *DeliveryRepository) GetDocuments(ctx context.Context, userID, lang string) ([]models.DeliveryDocument, error) {
 	profile, err := r.GetProfileByUserID(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-
-	status := func(value string) string {
-		if value == "" {
-			return "missing"
+	files := map[string]struct {
+		File string `json:"file"`
+	}{}
+	if profile.KYCDocuments != nil && *profile.KYCDocuments != "" {
+		if err := json.Unmarshal([]byte(*profile.KYCDocuments), &files); err != nil {
+			return nil, fmt.Errorf("rider documents: %w", err)
 		}
-		if profile.KYCStatus == "verified" {
-			return "verified"
-		}
-		return "uploaded"
 	}
-
-	return []models.DeliveryDocument{
-		{Name: "Driving License", Status: status(profile.LicenseNumber)},
-		{Name: "Vehicle RC", Status: status(profile.VehicleNumber)},
-		{Name: "Identity Proof", Status: status(profile.Phone)},
-	}, nil
+	var code string
+	if err := r.db.QueryRow(ctx, `SELECT coalesce(country, '') FROM delivery_profiles WHERE user_id = $1`,
+		userID).Scan(&code); err != nil {
+		return nil, fmt.Errorf("rider country: %w", err)
+	}
+	country := market.Live()
+	if c, ok := market.Get(code); ok {
+		country = c
+	}
+	out := []models.DeliveryDocument{}
+	for _, d := range country.DocsFor("delivery_partner") {
+		status := "missing"
+		if files[d.Code].File != "" {
+			status = "uploaded"
+			if profile.KYCStatus == "verified" {
+				status = "verified"
+			}
+		}
+		name, _ := country.SeenTitle(d.Code, lang)
+		out = append(out, models.DeliveryDocument{Name: name, Status: status})
+	}
+	return out, nil
 }
 
 // RiderTrip is one delivery the rider finished (or that was cancelled after

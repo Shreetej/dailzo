@@ -165,8 +165,8 @@ func (r *RegistrationRepository) IsRegistrationOwner(ctx context.Context, restau
 
 // GetVendorOutlets returns outlets in the Partner app Outlet JSON shape.
 func (r *RegistrationRepository) GetVendorOutlets(ctx context.Context, restaurantID string) ([]map[string]interface{}, error) {
-	query := `SELECT id, outlet_type, menu, cuisines, cost_for_two,
-	                 avg_delivery_time, address, packaging_charge,
+	query := `SELECT id, coalesce(outlet_type, ''), coalesce(menu, ''), cuisines, cost_for_two,
+	                 coalesce(avg_delivery_time, ''), address, packaging_charge,
 	                 operating_hours, is_active
 	          FROM vendor_outlets
 	          WHERE restaurant_id = $1

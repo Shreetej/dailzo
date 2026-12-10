@@ -86,6 +86,7 @@ type DeliveryTask struct {
 	CashDue          float64    `json:"cash_due,omitempty"`    // cash to take from the customer on a cash order
 	AssignedAt       time.Time  `json:"assigned_at"`
 	AcceptedAt       *time.Time `json:"accepted_at,omitempty"`
+	ArrivedAt        *time.Time `json:"arrived_at,omitempty"` // the rider said they reached the store
 	PickedUpAt       *time.Time `json:"picked_up_at,omitempty"`
 	DeliveredAt      *time.Time `json:"delivered_at,omitempty"`
 	CancelledAt      *time.Time `json:"cancelled_at,omitempty"`

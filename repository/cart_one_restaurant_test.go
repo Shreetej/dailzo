@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
+
+	"dailzo/models"
 )
 
 // A food cart holds dishes from one restaurant. A cart with two restaurants
@@ -28,8 +31,12 @@ func TestAddCartItem_OneRestaurantPerFoodCart(t *testing.T) {
 		WHERE a.restaurant_id IS NOT NULL LIMIT 1`).Scan(&dishA, &dishA2, &dishB); err != nil {
 		t.Skipf("need dishes from two restaurants: %v", err)
 	}
+	// Noon on a Wednesday, market time: inside every seeded store's hours,
+	// whatever time the test runs.
+	clockNow = func() time.Time { return time.Date(2026, 12, 9, 12, 0, 0, 0, models.MarketLocation()) }
 	t.Cleanup(func() {
 		_, _ = pool.Exec(context.Background(), `DELETE FROM cart_items WHERE user_id = $1 AND cart_type = 'food'`, userID)
+		clockNow = time.Now
 	})
 
 	if _, err := repo.AddCartItem(ctx, userID, "food", dishA, "", 1, nil); err != nil {

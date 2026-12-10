@@ -180,10 +180,16 @@ func (r *SupportRepository) SetMisses(ctx context.Context, id string, misses int
 	return err
 }
 
-// SetOrder ties the chat to the order it's about, when known.
+// SetOrder ties the chat to the order the customer is asking about now: a
+// chat that goes on to a newer order shows that one to the agent. An empty
+// id leaves the chat's order as it is.
 func (r *SupportRepository) SetOrder(ctx context.Context, id, orderID string) error {
-	_, err := r.db.Exec(ctx, `UPDATE support_conversations SET order_id = NULLIF($2, '') WHERE id = $1 AND order_id IS NULL`, id, orderID)
-	return err
+	_, err := r.db.Exec(ctx, `UPDATE support_conversations SET order_id = $2
+		WHERE id = $1 AND $2 <> '' AND order_id IS DISTINCT FROM $2`, id, strings.TrimSpace(orderID))
+	if err != nil {
+		return fmt.Errorf("set chat order: %w", err)
+	}
+	return nil
 }
 
 // HandOff puts the chat in the support queue (once; later calls keep it).
@@ -217,14 +223,20 @@ WHERE id = $1 AND status = 'waiting_agent' AND NOT needs_admin AND EXISTS (SELEC
 }
 
 // requeueUnanswered hands back chats an agent was given but hasn't answered
-// within the desk's time, then shares them out again.
+// within the desk's time, then shares them out again. A chat the agent did
+// answer goes back too once the customer has written again and the agent is
+// no longer online to see it.
 func (r *SupportRepository) requeueUnanswered(ctx context.Context) error {
 	rows, err := r.db.Query(ctx, `
 UPDATE support_conversations c SET status = 'waiting_agent', assigned_agent_id = NULL, last_updated_on = now()
 WHERE c.status = 'with_agent'
   AND c.last_updated_on < now() - make_interval(mins => coalesce((SELECT unanswered_minutes FROM support_settings WHERE id = 1), 3))
-  AND NOT EXISTS (SELECT 1 FROM support_messages m WHERE m.conversation_id = c.id AND m.sender = 'agent'
-                  AND m.created_on >= coalesce(c.handed_off_on, c.created_on))
+  AND (NOT EXISTS (SELECT 1 FROM support_messages m WHERE m.conversation_id = c.id AND m.sender = 'agent'
+                   AND m.created_on >= coalesce(c.handed_off_on, c.created_on))
+       OR (NOT EXISTS (SELECT 1 FROM support_staff s WHERE s.user_id = c.assigned_agent_id
+                       AND s.is_active AND s.status = 'online')
+           AND (SELECT m.sender FROM support_messages m WHERE m.conversation_id = c.id
+                ORDER BY m.created_on DESC LIMIT 1) = 'customer'))
 RETURNING c.id`)
 	if err != nil {
 		return fmt.Errorf("requeue chats: %w", err)
@@ -298,7 +310,9 @@ func (r *SupportRepository) Queue(ctx context.Context, status, agentID string) (
 		LEFT JOIN users u ON u.id = c.user_id
 		LEFT JOIN LATERAL (SELECT body, created_on FROM support_messages m
 		                   WHERE m.conversation_id = c.id ORDER BY created_on DESC LIMIT 1) lm ON true
-		WHERE c.status = $1`
+		WHERE c.status = $1
+		  -- A chat opened and left without a word isn't one to watch.
+		  AND (c.status <> 'bot' OR lm.created_on IS NOT NULL)`
 	args := []any{status}
 	if agentID != "" {
 		q += ` AND c.assigned_agent_id = $2`

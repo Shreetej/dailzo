@@ -122,4 +122,26 @@ func TestDeliveryRequestPayAndDistance(t *testing.T) {
 	if found != 2 {
 		t.Fatalf("found %d of the 2 requests", found)
 	}
+
+	// A rider in Jeddah isn't offered these Riyadh pickups; one in Riyadh is.
+	offered := func(lat, lng float64) int {
+		t.Helper()
+		tasks, err := repo.GetAvailableOrdersNear(ctx, rider, &lat, &lng)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, task := range tasks {
+			if task.OrderID == pinned || task.OrderID == unpinned {
+				n++
+			}
+		}
+		return n
+	}
+	if n := offered(21.5433, 39.1728); n != 0 {
+		t.Errorf("rider in Jeddah offered %d Riyadh pickups", n)
+	}
+	if n := offered(24.7000, 46.6800); n != 2 {
+		t.Errorf("rider in Riyadh offered %d of the 2 pickups", n)
+	}
 }

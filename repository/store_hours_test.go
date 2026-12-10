@@ -132,3 +132,42 @@ VALUES ($1, $2, 'QA Night Mart', 'Owner', '5550099', true, '18:00-02:00')`, mart
 		t.Errorf("switched-off products: %v %v", products, err)
 	}
 }
+
+// Hours set on the Outlets screen (per day) decide over the hours given when
+// joining; a day left out is closed; hours past midnight carry into the next
+// morning; stores with no outlet hours keep their own.
+func TestStoreOpenByOutletWeek(t *testing.T) {
+	loc := models.MarketLocation()
+	tue := func(h, m int) time.Time { return time.Date(2026, 12, 8, h, m, 0, 0, loc) } // a Tuesday
+	week := `[{"monday": {"open": "18:00", "close": "02:00"},
+	           "tuesday": {"open": "09:00", "close": "17:00"},
+	           "thursday": {"opening": "10:00", "closing": "24:00"}}]`
+	cases := []struct {
+		name   string
+		now    time.Time
+		raw    string
+		on     bool
+		want   bool
+		reason string
+		opens  string
+	}{
+		{"in today's hours", tue(10, 0), week, true, true, "", ""},
+		{"before today's hours", tue(8, 0), week, true, false, "hours", "09:00"},
+		{"Monday's night runs into Tuesday", tue(1, 30), week, true, true, "", ""},
+		{"after Monday's night ends", tue(2, 0), week, true, false, "hours", "09:00"},
+		{"after today's hours: Thursday next", tue(18, 0), week, true, false, "hours", "10:00"},
+		{"closed Wednesday", time.Date(2026, 12, 9, 12, 0, 0, 0, loc), week, true, false, "hours", "10:00"},
+		{"old keys, open till midnight", time.Date(2026, 12, 10, 23, 30, 0, 0, loc), week, true, true, "", ""},
+		{"switched off", tue(10, 0), week, false, false, "switched_off", ""},
+		{"any open outlet opens the store", tue(20, 0), `[{"tuesday": {"open": "09:00", "close": "17:00"}}, {"tuesday": {"open": "19:00", "close": "23:00"}}]`, true, true, "", ""},
+		// No outlet hours: the joining hours (12:00–23:00) decide.
+		{"no outlet hours", tue(10, 0), `[]`, true, false, "hours", "12:00"},
+		{"unreadable outlet hours", tue(13, 0), `[{"tuesday": {"open": "9am", "close": "5pm"}}]`, true, true, "", ""},
+	}
+	for _, c := range cases {
+		got := storeOpenFrom(c.now, c.on, "12:00", "23:00", []byte(c.raw))
+		if got.Open != c.want || got.ClosedReason != c.reason || got.OpensAt != c.opens {
+			t.Errorf("%s: got %+v, want open=%v reason=%q opens=%q", c.name, got, c.want, c.reason, c.opens)
+		}
+	}
+}

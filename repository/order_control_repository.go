@@ -625,7 +625,8 @@ func releaseOrderTx(ctx context.Context, tx pgx.Tx, orderID, actor, kind string,
 		return rider, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE orders SET delivery_person_id = NULL, rider_assigned_on = NULL,
-  status = CASE WHEN status IN ('picked_up', 'in_transit') THEN 'ready' ELSE status END,
+  delivery_status = CASE WHEN status IN ('picked_up', 'in_transit', 'out_for_delivery') THEN 'ready' ELSE delivery_status END,
+  status = CASE WHEN status IN ('picked_up', 'in_transit', 'out_for_delivery') THEN 'ready' ELSE status END,
   reoffered_on = localtimestamp, last_updated_on = localtimestamp WHERE id = $1`, orderID); err != nil {
 		return rider, fmt.Errorf("take order off rider: %w", err)
 	}

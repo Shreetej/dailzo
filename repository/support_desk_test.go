@@ -123,10 +123,15 @@ func TestSupportDesk(t *testing.T) {
 	if err := repo.Decide(ctx, sup, big, Decision{Culprit: "trdin", Refund: 300}); !errors.Is(err, ErrNotYours) {
 		t.Errorf("supervisor settling admin's: %v", err)
 	}
-	if err := repo.Decide(ctx, admin, big, Decision{Culprit: "trdin", Refund: 300}); err != nil {
+	// Both complaints are about the same order of 300, and 40 is already
+	// back with the customer: the refunds can't add up to more than 300.
+	if err := repo.Decide(ctx, admin, big, Decision{Culprit: "trdin", Refund: 300}); !errors.Is(err, ErrBadRefund) {
+		t.Errorf("refunding more than is left on the order: %v", err)
+	}
+	if err := repo.Decide(ctx, admin, big, Decision{Culprit: "trdin", Refund: 260}); err != nil {
 		t.Fatal(err)
 	}
-	if c, _ := repo.Case(ctx, big); c.RefundPaidBy != "trdin" || c.RefundAmount != 300 {
+	if c, _ := repo.Case(ctx, big); c.RefundPaidBy != "trdin" || c.RefundAmount != 260 {
 		t.Errorf("admin's decision: %+v", c)
 	}
 

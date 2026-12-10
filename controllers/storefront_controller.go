@@ -28,7 +28,13 @@ type StorefrontController struct {
 	payments *repository.PaymentV2Repository
 	// photoUploaded checks a pickup photo really is in storage; tests swap it.
 	photoUploaded func(ctx context.Context, url string) error
+	// onlinePay is on when a card gateway is set up. Without one only cash
+	// orders are taken.
+	onlinePay bool
 }
+
+// TakeOnlinePayments says whether a card gateway is set up.
+func (c *StorefrontController) TakeOnlinePayments(on bool) { c.onlinePay = on }
 
 func NewStorefrontController(
 	repo *repository.StorefrontRepository,
@@ -132,6 +138,9 @@ func (c *StorefrontController) AddCartItem(ctx *fiber.Ctx) error {
 	if body.CartType == "" {
 		body.CartType = "food"
 	}
+	if body.Quantity > 99 {
+		return response.BadRequest(ctx, "at most 99 of one item")
+	}
 	id, err := c.repo.AddCartItem(ctx.Context(), uid, body.CartType, body.ProductID,
 		body.VariantID, body.Quantity, body.SelectedOptionIDs)
 	var other *repository.CartOtherRestaurantError
@@ -146,7 +155,11 @@ func (c *StorefrontController) AddCartItem(ctx *fiber.Ctx) error {
 	if errors.As(err, &closed) {
 		return storeClosed(ctx, closed)
 	}
+	if errors.Is(err, repository.ErrBadVariant) {
+		return response.Error(ctx, fiber.StatusBadRequest, "BAD_VARIANT", err.Error())
+	}
 	if err != nil {
+		log.Printf("add to cart %s: %v", body.ProductID, err)
 		return response.InternalError(ctx, "could not add to cart")
 	}
 	return response.Created(ctx, fiber.Map{"id": id})
@@ -214,6 +227,16 @@ func (c *StorefrontController) CreateOrder(ctx *fiber.Ctx) error {
 	var meta map[string]any
 	if err := ctx.BodyParser(&meta); err != nil {
 		return response.BadRequest(ctx, "invalid input")
+	}
+	// An order with no method is paid in cash. Any other method needs a card
+	// gateway: without one the payment could never be taken, yet the store
+	// made the order and the rider handed it over without asking for money.
+	method := strings.TrimSpace(fmt.Sprint(meta["payment_method"]))
+	if meta["payment_method"] == nil || method == "" {
+		meta["payment_method"] = "Cash On Delivery"
+	} else if !repository.IsCashMethod(method) && !c.onlinePay {
+		return response.Error(ctx, fiber.StatusConflict, "PAYMENT_METHOD_UNAVAILABLE",
+			"only cash on delivery is available right now")
 	}
 	order, err := c.repo.Checkout(ctx.Context(), uid, meta)
 	if err != nil {
@@ -403,6 +426,9 @@ func (c *StorefrontController) UpdateVendorOrderStatus(ctx *fiber.Ctx) error {
 	case err != nil:
 		return response.Error(ctx, fiber.StatusConflict, "STATUS_OUT_OF_ORDER", err.Error())
 	}
+	if steps.WaitBlocks(to) {
+		return response.Error(ctx, fiber.StatusConflict, "WAITING_FOR_CUSTOMER", repository.ErrWaitingForCustomer.Error())
+	}
 	byRider := rider && !seller && userType != "admin"
 	if to == "picked_up" && !byRider && !steps.HasRider {
 		return response.Error(ctx, fiber.StatusConflict, "NO_RIDER_YET", "no rider has taken this order yet")
@@ -444,9 +470,15 @@ func (c *StorefrontController) UpdateVendorOrderStatus(ctx *fiber.Ctx) error {
 				return response.Error(ctx, fiber.StatusBadRequest, "CASH_NOT_COLLECTED",
 					fmt.Sprintf("collect %.2f %s cash before marking this order delivered", cod.Amount, cod.Currency))
 			}
-			if _, err := c.payments.SetCODCollected(ctx.Context(), cod.ID, uid, false); err != nil {
+			paid, err := c.payments.SetCODCollected(ctx.Context(), cod.ID, uid, false)
+			if err != nil {
 				log.Printf("deliver %s: %v", orderID, err)
 				return response.InternalError(ctx, "could not record the cash")
+			}
+			// The cash is in, so the order is delivered either way; a missing
+			// invoice is logged and made again by the cash route.
+			if err := issueInvoice(ctx.Context(), c.payments, paid); err != nil {
+				log.Printf("deliver %s: invoice: %v", orderID, err)
 			}
 		}
 	}
@@ -706,6 +738,9 @@ func (c *StorefrontController) PostCartQuote(ctx *fiber.Ctx) error {
 
 	quote, err := c.repo.QuoteLines(ctx.Context(), body.CartType, body.Region,
 		body.Tip, body.CouponCode, body.Lines)
+	if errors.Is(err, repository.ErrTooManyLines) {
+		return response.BadRequest(ctx, err.Error())
+	}
 	if err != nil {
 		return response.InternalError(ctx, "could not price cart")
 	}

@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"errors"
 	"log"
 
@@ -150,17 +151,30 @@ func (c *PaymentV2Controller) CreatePayment(ctx *fiber.Ctx) error {
 // payment (idempotent). VAT is split at the KSA rate; the Phase-1 TLV QR + PIH
 // chain are populated. Phase-2 cryptographic stamp + clearance are the TODO.
 func (c *PaymentV2Controller) generateInvoice(ctx *fiber.Ctx, p models.PaymentV2) {
+	if err := issueInvoice(ctx.Context(), c.repo, p); err != nil {
+		log.Printf("invoice for payment %s: %v", p.ID, err)
+	}
+}
+
+// issueInvoice makes the payment's draft invoice, once. Cash taken by the
+// rider through the order status route gets one too: only the separate
+// cash route used to make it, so those orders had no invoice.
+func issueInvoice(ctx context.Context, repo *repository.PaymentV2Repository, p models.PaymentV2) error {
 	subtotal, vat := payments.VATBreakdown(p.Amount, models.VATRate)
-	prevHash, _ := c.repo.LastInvoiceHash(ctx.Context())
+	prevHash, err := repo.LastInvoiceHash(ctx)
+	if err != nil {
+		return err
+	}
 	invNo := "INV-" + p.ID
 	uuid := payments.NewUUID()
 	hash := payments.InvoiceHash(invNo, prevHash, p.Amount, p.LastUpdatedOn)
 	qr := payments.BuildPhase1QR(p.LastUpdatedOn, p.Amount, vat)
-	_, _ = c.repo.CreateInvoice(ctx.Context(), models.Invoice{
+	_, err = repo.CreateInvoice(ctx, models.Invoice{
 		OrderID: p.OrderID, PaymentID: p.ID, InvoiceNumber: invNo, ZatcaUUID: uuid,
 		ZatcaPIH: hash, QRBase64: qr, Status: "draft", Subtotal: subtotal,
 		VATAmount: vat, Total: p.Amount, Currency: p.Currency,
 	})
+	return err
 }
 
 // canSeeOrder answers 404 (not found) or 403 unless the caller is the

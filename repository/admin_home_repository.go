@@ -75,7 +75,7 @@ func (r *AdminHomeRepository) Today(ctx context.Context) (AdminToday, error) {
   (SELECT count(DISTINCT restaurant_id) FROM orders WHERE lower(status) = 'pending' AND accepted_at IS NULL)::int,
   (SELECT count(*) FROM approvals a WHERE a.status = 'pending' AND `+approvalLive+`)::int,
   (SELECT count(*) FROM support_conversations WHERE status = 'waiting_agent')::int,
-  (SELECT count(*) FROM support_conversations WHERE status = 'bot')::int,
+  (SELECT count(*) FROM support_conversations WHERE status = 'bot' AND EXISTS (SELECT 1 FROM support_messages m WHERE m.conversation_id = support_conversations.id))::int,
   (SELECT count(*) FROM support_conversations WHERE status = 'resolved')::int,
   (SELECT count(*) FROM complaints WHERE status NOT IN ('resolved','closed'))::int,
   (SELECT count(*) FROM complaints WHERE status = 'escalated' AND needs_admin)::int

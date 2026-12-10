@@ -1,10 +1,17 @@
 package websocket
 
 import (
+	"log"
 	"sync"
+	"time"
 
 	"github.com/gofiber/websocket/v2"
 )
+
+// writeWait is how long a send to one phone may take. Without it, one phone
+// that stopped reading held up every other order's tracking, and then the
+// riders' location requests that feed the hub.
+const writeWait = 5 * time.Second
 
 // Hub manages WebSocket connections for real-time delivery tracking
 type Hub struct {
@@ -65,16 +72,21 @@ func (h *Hub) Run() {
 			h.mu.Unlock()
 
 		case update := <-h.broadcast:
-			h.mu.RLock()
-			if conns, ok := h.clients[update.OrderID]; ok {
-				for conn := range conns {
-					if err := conn.WriteJSON(update); err != nil {
-						// Connection error, will be cleaned up on next read
-						continue
+			h.mu.Lock()
+			for conn := range h.clients[update.OrderID] {
+				err := conn.SetWriteDeadline(time.Now().Add(writeWait))
+				if err == nil {
+					err = conn.WriteJSON(update)
+				}
+				if err != nil {
+					// Closing ends the phone's read loop, which unregisters it.
+					delete(h.clients[update.OrderID], conn)
+					if cerr := conn.Close(); cerr != nil {
+						log.Printf("WebSocket: close after failed send for order %s: %v", update.OrderID, cerr)
 					}
 				}
 			}
-			h.mu.RUnlock()
+			h.mu.Unlock()
 		}
 	}
 }

@@ -70,6 +70,16 @@ func (s *Server) PatchOrdersOrderIdStatus(c *fiber.Ctx, orderId string) error {
 	if rider && !seller && userType != "admin" {
 		return response.Forbidden(c, "Riders update orders from the rider app")
 	}
+	// Steps from pickup on need a rider, codes and the cash, which only the
+	// vendor route checks: here a store could mark an order picked up with
+	// no rider, and admin could deliver it without the cash.
+	if r, ok := repository.StatusRank(status); ok && r > repository.ReadyRank {
+		return response.Error(c, fiber.StatusConflict, "USE_VENDOR_ROUTE",
+			"pickup and delivery are set through PATCH /vendor/orders/{id}/status")
+	}
+	if steps.WaitBlocks(status) {
+		return response.Error(c, fiber.StatusConflict, "WAITING_FOR_CUSTOMER", repository.ErrWaitingForCustomer.Error())
+	}
 	switch err := repository.CheckStatusChange(steps.Status, status, seller, rider, userType); {
 	case errors.Is(err, repository.ErrStatusNotYours):
 		return response.Forbidden(c, err.Error())
@@ -112,13 +122,16 @@ func (s *Server) PostOrdersOrderIdAssignDelivery(c *fiber.Ctx, orderId string) e
 		return response.Forbidden(c, "Only Trdin admin can assign a rider here")
 	}
 
-	// Verify delivery person exists
-	_, err := s.deliveryRepo.GetProfileByID(c.Context(), *req.DeliveryPersonId)
+	// The body names the rider's profile; orders keep the rider's user id.
+	profile, err := s.deliveryRepo.GetProfileByID(c.Context(), *req.DeliveryPersonId)
 	if err != nil {
 		return response.BadRequest(c, "Delivery person not found")
 	}
 
-	err = s.orderRepo.AssignDeliveryPerson(c.Context(), orderId, *req.DeliveryPersonId)
+	err = s.orderRepo.AssignDeliveryPerson(c.Context(), orderId, profile.UserID)
+	if errors.Is(err, repository.ErrStatusChanged) {
+		return response.Error(c, fiber.StatusConflict, "NOT_READY_OR_TAKEN", "the order isn't ready, or a rider has it already")
+	}
 	if err != nil {
 		if err.Error() == "order not found" {
 			return response.NotFound(c, "Order not found")

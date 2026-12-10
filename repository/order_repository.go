@@ -280,7 +280,9 @@ func (r *OrderRepository) UpdateOrderStatus(ctx context.Context, orderID, from, 
 	// does; this route used to leave it unchanged.
 	query := `UPDATE orders
 		SET status = $1, last_updated_on = $2, last_modified_by = $3,
-		    delivery_status = COALESCE(NULLIF($5, ''), delivery_status)
+		    delivery_status = COALESCE(NULLIF($5, ''), delivery_status),
+		    accepted_at = CASE WHEN $1 IN ('confirmed', 'preparing', 'ready') THEN COALESCE(accepted_at, NOW())
+		                  ELSE accepted_at END
 		WHERE id = $4 AND ($6 = '' OR lower(coalesce(status, '')) = $6)`
 
 	result, err := r.db.Exec(ctx, query,
@@ -308,10 +310,12 @@ func (r *OrderRepository) UpdateOrderStatus(ctx context.Context, orderID, from, 
 
 // AssignDeliveryPerson assigns a delivery person to an order
 func (r *OrderRepository) AssignDeliveryPerson(ctx context.Context, orderID string, deliveryPersonID string) error {
+	// Only a ready order no rider has yet: this used to take any order, even
+	// one another rider was carrying.
 	query := `UPDATE orders
-		SET delivery_person_id = $1, delivery_status = 'assigned',
+		SET delivery_person_id = $1, delivery_status = 'assigned', rider_assigned_on = localtimestamp,
 			last_updated_on = $2, last_modified_by = $3
-		WHERE id = $4`
+		WHERE id = $4 AND status = 'ready' AND delivery_person_id IS NULL`
 
 	now := time.Now()
 	result, err := r.db.Exec(ctx, query,
@@ -326,6 +330,13 @@ func (r *OrderRepository) AssignDeliveryPerson(ctx context.Context, orderID stri
 	}
 
 	if result.RowsAffected() == 0 {
+		var exists bool
+		if err := r.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM orders WHERE id = $1)`, orderID).Scan(&exists); err != nil {
+			return fmt.Errorf("failed to assign delivery person: %w", err)
+		}
+		if exists {
+			return ErrStatusChanged
+		}
 		return errors.New("order not found")
 	}
 

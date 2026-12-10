@@ -345,10 +345,32 @@ func (r *UserRepository) UpdatePassword(ctx context.Context, userID, newPassword
 // whatever was there (a user only ever has one active device token at a time
 // in this simple model — multi-device would need its own table).
 func (r *UserRepository) SetFCMToken(ctx context.Context, userID, token string) error {
-	_, err := r.db.Exec(ctx,
-		`UPDATE users SET fcm_token = $1, last_updated_on = $2 WHERE id = $3`,
-		token, time.Now(), userID)
-	return err
+	// A phone belongs to the account signed in on it now: the same token on
+	// an account used before on this phone would get its pushes too.
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("save device token: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE users SET fcm_token = NULL WHERE fcm_token = $1 AND id <> $2`, token, userID); err != nil {
+		return fmt.Errorf("save device token: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE users SET fcm_token = $1, last_updated_on = $2 WHERE id = $3`,
+		token, time.Now(), userID); err != nil {
+		return fmt.Errorf("save device token: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("save device token: %w", err)
+	}
+	return nil
+}
+
+// ClearFCMToken stops pushes to the account's phone, e.g. on sign-out.
+func (r *UserRepository) ClearFCMToken(ctx context.Context, userID string) error {
+	if _, err := r.db.Exec(ctx, `UPDATE users SET fcm_token = NULL WHERE id = $1`, userID); err != nil {
+		return fmt.Errorf("clear device token: %w", err)
+	}
+	return nil
 }
 
 // DeleteUser deletes a user by ID

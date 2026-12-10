@@ -101,6 +101,12 @@ func (r *PaymentV2Repository) Transition(ctx context.Context, paymentID, toStatu
 	if !models.CanTransition(cur.Status, toStatus) {
 		return models.PaymentV2{}, fmt.Errorf("illegal transition %s -> %s", cur.Status, toStatus)
 	}
+	// The same step again (a double tap, a repeated webhook) changes
+	// nothing: it used to add the amount and a ledger row a second time.
+	// Partial refunds are the one step that really repeats.
+	if cur.Status == toStatus && toStatus != models.StatusPartiallyRefunded {
+		return *cur, nil
+	}
 
 	now := time.Now()
 	newCaptured := cur.AmountCaptured + o.CaptureAmount
@@ -463,7 +469,9 @@ func (r *PaymentV2Repository) LastInvoiceHash(ctx context.Context) (string, erro
 func (r *PaymentV2Repository) CreateInvoice(ctx context.Context, inv models.Invoice) (models.Invoice, error) {
 	// Skip if an invoice already exists for this payment.
 	var n int
-	_ = r.db.QueryRow(ctx, `SELECT count(*) FROM invoices WHERE payment_id=$1`, inv.PaymentID).Scan(&n)
+	if err := r.db.QueryRow(ctx, `SELECT count(*) FROM invoices WHERE payment_id=$1`, inv.PaymentID).Scan(&n); err != nil {
+		return models.Invoice{}, fmt.Errorf("read invoices: %w", err)
+	}
 	if n > 0 {
 		existing, err := r.GetInvoiceByPayment(ctx, inv.PaymentID)
 		if err == nil && existing != nil {
@@ -570,8 +578,12 @@ type PaymentOrder struct {
 }
 
 // IsCash reports whether the customer chose to pay cash on delivery.
-func (o PaymentOrder) IsCash() bool {
-	m := strings.ToLower(strings.TrimSpace(o.Method))
+func (o PaymentOrder) IsCash() bool { return IsCashMethod(o.Method) }
+
+// IsCashMethod reports whether an order's payment method is cash on
+// delivery ("cod", "Cash On Delivery", ...).
+func IsCashMethod(method string) bool {
+	m := strings.ToLower(strings.TrimSpace(method))
 	return m == models.MethodCOD || strings.Contains(m, "cash")
 }
 

@@ -649,7 +649,7 @@ func (r *SupportDeskRepository) Overview(ctx context.Context) (DeskOverview, err
   (SELECT count(*) FROM support_staff WHERE is_active AND status = 'break')::int,
   (SELECT count(*) FROM support_staff WHERE is_active)::int,
   (SELECT count(*) FROM support_conversations WHERE status = 'waiting_agent')::int,
-  (SELECT count(*) FROM support_conversations WHERE status = 'bot')::int,
+  (SELECT count(*) FROM support_conversations WHERE status = 'bot' AND EXISTS (SELECT 1 FROM support_messages m WHERE m.conversation_id = support_conversations.id))::int,
   (SELECT count(*) FROM support_conversations WHERE status = 'resolved')::int,
   (SELECT floor(extract(epoch FROM now() - min(handed_off_on)) / 60)::int FROM support_conversations WHERE status = 'waiting_agent'),
   (SELECT count(*) FROM complaints WHERE status IN ('resolved','closed') AND resolved_on >= date_trunc('day', localtimestamp))::int,

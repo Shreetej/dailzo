@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"dailzo/config"
+	"dailzo/models"
 	"fmt"
 	"log"
 	"os"
@@ -44,6 +45,12 @@ func ConnectDatabase(cfg config.Config) {
 	config.MinConns = envInt("DB_MIN_CONNS", 2)
 	config.MaxConnLifetime = time.Hour        // Maximum lifetime of a connection
 	config.MaxConnIdleTime = 30 * time.Minute // Maximum idle time for a connection
+
+	// Times are kept as the market's wall clock, which is how both apps show
+	// them. The database's own clock (localtimestamp) is set to the market
+	// here, as Go's is in main: on a host in UTC, orders were stored 3 hours
+	// behind what the apps took them to be.
+	config.ConnConfig.RuntimeParams["timezone"] = models.MarketZone()
 
 	// Create a new connection pool
 	DB, err = pgxpool.NewWithConfig(context.Background(), config)

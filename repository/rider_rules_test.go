@@ -84,6 +84,30 @@ VALUES ($1, $2, $3, 'ready', 50, localtimestamp, localtimestamp)`, o, customer, 
 	if err != nil || l.Carrying != 2 || l.CanTake || !l.Online {
 		t.Errorf("limits while full: %+v %v", l, err)
 	}
+	// Both carried orders are listed; the one-at-a-time view gets one of them.
+	// The rider reached the first store: that order says so, the other not.
+	if _, err := delivery.RecordStoreArrival(ctx, rider, orders[0], nil, nil); err != nil {
+		t.Fatalf("arrive: %v", err)
+	}
+	tasks, err := delivery.GetActiveTasks(ctx, rider)
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("active tasks: %+v %v", tasks, err)
+	}
+	for _, task := range tasks {
+		if (task.ArrivedAt != nil) != (task.OrderID == orders[0]) {
+			t.Errorf("order %s arrived_at = %v", task.OrderID, task.ArrivedAt)
+		}
+	}
+	carried := map[string]bool{tasks[0].OrderID: true, tasks[1].OrderID: true}
+	if !carried[orders[0]] || !carried[orders[1]] || tasks[0].DeliveryPersonID != prof {
+		t.Errorf("active tasks: %+v", tasks)
+	}
+	if one, err := delivery.GetActiveTask(ctx, rider); err != nil || one == nil || one.OrderID != tasks[0].OrderID {
+		t.Errorf("active task: %+v %v", one, err)
+	}
+	if none, err := delivery.GetActiveTasks(ctx, loner); err != nil || len(none) != 0 {
+		t.Errorf("rider with nothing: %+v %v", none, err)
+	}
 	if err := online.SetOnline(ctx, rider, false); !errors.Is(err, ErrHoldingOrders) {
 		t.Errorf("offline while holding: %v", err)
 	}

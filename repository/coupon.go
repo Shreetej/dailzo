@@ -114,8 +114,10 @@ func resolveCoupon(
 			ids = append(ids, id)
 		}
 	}
-	// Dates are stored as YYYY-MM-DD strings, so they compare lexically.
-	today := now.UTC().Format("2006-01-02")
+	// Dates are stored as YYYY-MM-DD strings, so they compare lexically. They
+	// are the market's dates: in UTC a coupon ran 3 hours past its last day
+	// in Riyadh and started 3 hours late.
+	today := now.In(models.MarketLocation()).Format("2006-01-02")
 
 	rows, err := q.Query(ctx, `
 		SELECT id, restaurant_id, code, type, segment, percent, flat_amount,
