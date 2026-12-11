@@ -99,6 +99,36 @@ func (r *StorefrontRepository) VendorProductOptionGroups(ctx context.Context, pr
 	return collectMaps(rows)
 }
 
+// OwnerOptionGroups lists the choice groups on every dish userID sells (their
+// restaurant's or grocery store's), each with its dish, for the Menu's
+// Add-ons tab. Removed groups and options are left out; dishes no longer on
+// sale are kept, since their choices come back with them.
+func (r *StorefrontRepository) OwnerOptionGroups(ctx context.Context, userID string) ([]map[string]any, error) {
+	rows, err := r.db.Query(ctx, `
+		SELECT btrim(p.id) AS product_id, coalesce(p.name, '') AS product_name, p.category_id,
+		       g.id, g.name, g.selection, g.is_required, g.is_active,
+		       COALESCE(jsonb_agg(jsonb_build_object(
+		           'id', o.id,
+		           'label', o.label,
+		           'price_delta', o.price_delta::float8,
+		           'is_active', o.is_active
+		       ) ORDER BY o.sort_order, o.label)
+		       FILTER (WHERE o.id IS NOT NULL), '[]'::jsonb) AS options
+		FROM product_option_groups g
+		JOIN food_products p ON btrim(p.id) = btrim(g.product_id)
+		LEFT JOIN restaurants rs ON rs.id = p.restaurant_id
+		LEFT JOIN grocery_profiles gp ON gp.id = p.outlet_id
+		LEFT JOIN product_options o ON o.group_id = g.id AND o.removed_at IS NULL
+		WHERE g.removed_at IS NULL
+		  AND (btrim(coalesce(rs.created_by, '')) = btrim($1) OR btrim(coalesce(gp.user_id, '')) = btrim($1))
+		GROUP BY p.id, p.name, p.category_id, g.id, g.name, g.selection, g.is_required, g.is_active, g.sort_order
+		ORDER BY p.name, g.sort_order, g.name`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("query option groups of %s: %w", userID, err)
+	}
+	return collectMaps(rows)
+}
+
 // SaveProductOptionGroups makes groups the product's full set of choices, in
 // one transaction: groups and options with a known id are updated, ones
 // without an id are added, and existing ones that aren't sent are removed

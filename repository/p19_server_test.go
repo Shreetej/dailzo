@@ -211,3 +211,16 @@ func TestAdminOrderSearch(t *testing.T) {
 		t.Errorf("one order = refunds %+v, cancelled by %q on %v", one.Refunds, one.CancelledRole, one.CancelledOn)
 	}
 }
+
+// A partner's Add-ons tab lists only their own dishes' choices.
+func TestOwnerOptionGroupsScoped(t *testing.T) {
+	pool := testDB(t)
+	repo := NewStorefrontRepository(pool)
+	got, err := repo.OwnerOptionGroups(context.Background(), GetIdToRecord("NOBODY"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("a stranger sees %d choice groups", len(got))
+	}
+}

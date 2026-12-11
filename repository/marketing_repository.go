@@ -40,7 +40,7 @@ func (r *MarketingRepository) GetDiscounts(ctx context.Context, ownerID string) 
 	          ) u ON true`
 	args := []any{}
 	if ownerID != "" {
-		query += ` WHERE dc.restaurant_id IN (SELECT id FROM restaurants WHERE created_by = $1)`
+		query += ` WHERE btrim(dc.restaurant_id) IN (` + ownedStoresSQL + `)`
 		args = append(args, ownerID)
 	}
 	query += ` ORDER BY dc.created_on DESC`
@@ -76,8 +76,10 @@ func (r *MarketingRepository) CreateDiscount(ctx context.Context, d models.Disco
 	if d.ID == "" {
 		d.ID = GetIdToRecord("DISC")
 	}
+	// Its dates decide when it runs. "upcoming" was the default before, but
+	// nothing ever made an upcoming discount active, so it never ran.
 	if d.Status == "" {
-		d.Status = "upcoming"
+		d.Status = "active"
 	}
 
 	// The controller has already checked and normalised ActiveTimes.
@@ -117,7 +119,7 @@ func (r *MarketingRepository) GetAdCampaigns(ctx context.Context, ownerID string
 	          FROM ad_campaigns`
 	args := []any{}
 	if ownerID != "" {
-		query += ` WHERE restaurant_id IN (SELECT id FROM restaurants WHERE created_by = $1)`
+		query += ` WHERE btrim(restaurant_id) IN (` + ownedStoresSQL + `)`
 		args = append(args, ownerID)
 	}
 	query += ` ORDER BY created_on DESC`
@@ -260,11 +262,21 @@ func jsonbOrEmpty(raw []byte) string {
 
 // OwnedRestaurantID is the restaurant userID owns ("" when none), for
 // campaigns created from the Partner app.
+// ownedStoresSQL lists the store ids account $1 owns: its restaurants and
+// its grocery store.
+const ownedStoresSQL = `SELECT btrim(id::text) FROM restaurants WHERE created_by = $1
+  UNION ALL SELECT btrim(id::text) FROM grocery_profiles WHERE user_id = $1`
+
 func (r *MarketingRepository) OwnedRestaurantID(ctx context.Context, userID string) (string, error) {
 	var id string
+	// A restaurant, or else a grocery store: grocery products carry the
+	// store's id as their outlet, so its coupons match its products.
 	err := r.db.QueryRow(ctx, `
-		SELECT id FROM restaurants WHERE created_by = $1
-		ORDER BY is_active DESC, created_on LIMIT 1`, userID).Scan(&id)
+		SELECT id FROM (
+		  (SELECT id::text AS id, 0 AS kind, is_active, created_on FROM restaurants WHERE created_by = $1)
+		  UNION ALL
+		  (SELECT id::text, 1, true, created_on FROM grocery_profiles WHERE user_id = $1)
+		) s ORDER BY kind, is_active DESC, created_on LIMIT 1`, userID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
@@ -278,7 +290,7 @@ func (r *MarketingRepository) OwnedRestaurantID(ctx context.Context, userID stri
 // restaurant userID owns.
 func (r *MarketingRepository) AdCampaignOwnedBy(ctx context.Context, id, userID string) (found, owned bool, err error) {
 	err = r.db.QueryRow(ctx, `
-		SELECT true, coalesce(c.restaurant_id IN (SELECT id FROM restaurants WHERE created_by = $2), false)
+		SELECT true, coalesce(btrim(c.restaurant_id) IN (`+strings.ReplaceAll(ownedStoresSQL, "$1", "$2")+`), false)
 		FROM ad_campaigns c WHERE c.id = $1`, id, userID).Scan(&found, &owned)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, false, nil

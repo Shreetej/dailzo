@@ -44,6 +44,20 @@ func (c *ProductOptionsController) canEdit(ctx *fiber.Ctx, productID string) (bo
 	return true, nil
 }
 
+// GET /vendor/product-options — every choice group on the caller's own
+// dishes, with the dish's id and name (the Menu's Add-ons tab).
+func (c *ProductOptionsController) OwnOptions(ctx *fiber.Ctx) error {
+	uid := userID(ctx)
+	if uid == "" {
+		return response.Unauthorized(ctx, "authentication required")
+	}
+	groups, err := c.options.OwnerOptionGroups(ctx.Context(), uid)
+	if err != nil {
+		return response.InternalError(ctx, "could not load the choices")
+	}
+	return response.Success(ctx, groups)
+}
+
 // GET /vendor/products/:id/options — the dish's choice groups, switched-off
 // ones included.
 func (c *ProductOptionsController) GetOptions(ctx *fiber.Ctx) error {

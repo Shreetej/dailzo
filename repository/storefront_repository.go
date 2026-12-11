@@ -862,8 +862,12 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 	}
 	// The store's Notifications list. No phone push: the app already rings
 	// for a new order while it is open.
+	pieces := 0
+	for _, it := range items {
+		pieces += max(toInt(it["quantity"]), 1)
+	}
 	rememberForStore(ctx, r.db, orderID, NotifOrders, "New order #"+orderNo(orderID),
-		fmt.Sprintf("%d item(s) · %.2f · waiting for you", len(items), total))
+		fmt.Sprintf("%d item(s) · %.2f · waiting for you", pieces, total))
 
 	return map[string]any{
 		"id": orderID, "orderId": orderID, "status": "pending",
@@ -931,7 +935,24 @@ const orderSelectColumns = `
 		         WHEN EXISTS (SELECT 1 FROM delivery_trace_events e
 		                       WHERE e.order_id = o.id AND e.status = '` + StoreArrivalStatus + `') THEN 'reached_restaurant'
 		         ELSE 'on_the_way_to_collect'
-		       END AS rider_stage`
+		       END AS rider_stage,
+		       -- For the store's order page: the discount on the bill, the
+		       -- customer's first name and last initial (not their phone or
+		       -- surname), how many orders they have placed with this store
+		       -- up to this one, and the store's commission rate, so the page
+		       -- can show what the store gets.
+		       coalesce(o.discount_amount, 0)::float8 AS discount_amount,
+		       o.stock_asked_on, o.stock_answer, o.stock_items,
+		       (SELECT nullif(trim(concat_ws(' ', nullif(trim(u.first_name), ''),
+		                 CASE WHEN nullif(trim(u.last_name), '') IS NULL THEN NULL
+		                      ELSE left(trim(u.last_name), 1) || '.' END)), '')
+		          FROM users u WHERE u.id = o.user_id) AS customer_first_name,
+		       (SELECT count(*)::int FROM orders o2
+		         WHERE o2.user_id = o.user_id AND o2.status <> 'cancelled'
+		           AND coalesce(o2.restaurant_id, o2.outlet_id) = coalesce(o.restaurant_id, o.outlet_id)
+		           AND coalesce(o2.order_date, o2.created_on) <= coalesce(o.order_date, o.created_on)) AS customer_orders_here,
+		       coalesce((SELECT rs.commission_rate FROM restaurants rs WHERE rs.id = o.restaurant_id),
+		                (SELECT g.commission_rate FROM grocery_profiles g WHERE g.id = o.outlet_id), 15)::float8 AS commission_rate`
 
 // GetVendorOrders lists orders belonging to one vendor. scope is the caller's
 // own businesses/outlets and is always applied; outletID, when given, narrows

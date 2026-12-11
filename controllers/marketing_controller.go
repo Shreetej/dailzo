@@ -94,7 +94,7 @@ func (c *MarketingController) ownRestaurant(ctx *fiber.Ctx, restaurantID *string
 		return false, response.InternalError(ctx, "could not check your restaurant")
 	}
 	if rid == "" {
-		return false, response.Forbidden(ctx, "only a restaurant partner can create campaigns")
+		return false, response.Forbidden(ctx, "only a store partner can create campaigns")
 	}
 	*restaurantID = rid
 	return true, nil

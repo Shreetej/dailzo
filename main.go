@@ -469,6 +469,7 @@ func main() {
 	productOptionsController := controllers.NewProductOptionsController(storefrontRepo, foodProductRepo)
 	v1.Put("/vendor/products/order", jwtHandler, productOptionsController.SaveOrder)
 	v1.Put("/vendor/products/times", jwtHandler, productOptionsController.SaveTimes)
+	v1.Get("/vendor/product-options", jwtHandler, productOptionsController.OwnOptions)
 	v1.Get("/vendor/products/:id/options", jwtHandler, productOptionsController.GetOptions)
 	v1.Put("/vendor/products/:id/options", jwtHandler, productOptionsController.SaveOptions)
 	v1.Post("/refunds", jwtHandler, storefrontController.CreateRefund)
