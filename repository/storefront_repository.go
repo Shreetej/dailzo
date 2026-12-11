@@ -860,6 +860,10 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	// The store's Notifications list. No phone push: the app already rings
+	// for a new order while it is open.
+	rememberForStore(ctx, r.db, orderID, NotifOrders, "New order #"+orderNo(orderID),
+		fmt.Sprintf("%d item(s) · %.2f · waiting for you", len(items), total))
 
 	return map[string]any{
 		"id": orderID, "orderId": orderID, "status": "pending",
@@ -1337,6 +1341,10 @@ func (r *StorefrontRepository) CreateComplaint(ctx context.Context, userID strin
 		asked, complaintPhotos(body["photo_urls"])).Scan(&status)
 	if err != nil {
 		return nil, err
+	}
+	if status == "open" {
+		rememberForStore(ctx, r.db, orderID, NotifCustomers, "Complaint on #"+orderNo(orderID),
+			"A customer reported a problem. Answer within 2 hours, then Trdin decides.")
 	}
 	return map[string]any{"id": id, "status": status}, nil
 }

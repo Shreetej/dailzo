@@ -98,6 +98,7 @@ func main() {
 	marketingRepo := repository.NewMarketingRepository(db.DB)
 	registrationRepo := repository.NewRegistrationRepository(db.DB)
 	marketingController := controllers.NewMarketingController(marketingRepo, registrationRepo)
+	notificationsController := controllers.NewNotificationsController(repository.NewNotificationRepository(db.DB))
 	registrationController := controllers.NewRegistrationController(registrationRepo)
 
 	// Object storage is optional at startup: without S3_* the server still
@@ -406,6 +407,9 @@ func main() {
 	v1.Get("/vendor/marketing/discounts", jwtHandler, marketingController.GetMyDiscounts)
 	v1.Get("/vendor/marketing/ads", jwtHandler, marketingController.GetMyAdCampaigns)
 	v1.Get("/orders/:order_id/out-of-stock", jwtHandler, marketingController.GetOrderOutOfStockItems)
+	// Notifications: every account's own list behind the bell.
+	v1.Get("/notifications", jwtHandler, notificationsController.List)
+	v1.Post("/notifications/read", jwtHandler, notificationsController.MarkRead)
 	// New outlets go through POST /vendor/outlets, which checks hours,
 	// charges and cuisines; this older route saved the body unchecked and
 	// let the caller pick the outlet's id.
@@ -547,6 +551,9 @@ func main() {
 	shifts := controllers.NewShiftController(repository.NewShiftRepository(db.DB))
 	// Trdin's final say: live orders, order rules, partner actions, appeals.
 	v1.Get("/admin/live-orders", jwtHandler, middleware.AdminOnly(), trdinControl.Live)
+	// Every order, finished ones too, and one order (the same page as a live one).
+	v1.Get("/admin/orders", jwtHandler, middleware.AdminOnly(), trdinControl.Orders)
+	v1.Get("/admin/orders/:id", jwtHandler, middleware.AdminOnly(), trdinControl.Order)
 	v1.Get("/admin/live-orders/:id", jwtHandler, middleware.AdminOnly(), trdinControl.Order)
 	v1.Get("/admin/live-orders/:id/riders", jwtHandler, middleware.AdminOnly(), trdinControl.OnlineRiders)
 	v1.Post("/admin/live-orders/:id/assign", jwtHandler, middleware.AdminOnly(), trdinControl.Assign)

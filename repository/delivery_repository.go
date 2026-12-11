@@ -739,8 +739,8 @@ func (r *DeliveryRepository) GetDocuments(ctx context.Context, userID, lang stri
 	return out, nil
 }
 
-// RiderTrip is one delivery the rider finished (or that was cancelled after
-// they took it). Times are wall-clock values as stored.
+// RiderTrip is one delivery the rider took: in progress, finished, or
+// cancelled after they took it. Times are wall-clock values as stored.
 type RiderTrip struct {
 	OrderID     string     `json:"order_id"`
 	OrderNo     string     `json:"order_no"`
@@ -756,8 +756,9 @@ type RiderTrip struct {
 	CashAmount  float64    `json:"order_total"`
 }
 
-// RiderTrips lists the rider's delivered and cancelled trips, newest first.
-// Earning is the flat per-trip fee the rest of the rider analytics use.
+// RiderTrips lists the rider's trips: the ones still on the way first, then
+// delivered and cancelled ones, newest first. Earning is the flat per-trip
+// fee the rest of the rider analytics use; a trip earns it once delivered.
 func (r *DeliveryRepository) RiderTrips(ctx context.Context, riderUserID string, limit int) ([]RiderTrip, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 100
@@ -766,8 +767,8 @@ func (r *DeliveryRepository) RiderTrips(ctx context.Context, riderUserID string,
 		SELECT o.id, o.status, COALESCE(o.restaurant_name,''), COALESCE(o.delivery_address,''), o.order_date,
 		       o.estimated_delivery_time, o.actual_delivery_time, COALESCE(o.tip, 0), COALESCE(o.total_amount, 0)
 		FROM orders o
-		WHERE o.delivery_person_id = $1 AND o.status IN ('delivered', 'cancelled')
-		ORDER BY COALESCE(o.actual_delivery_time, o.order_date) DESC
+		WHERE o.delivery_person_id = $1
+		ORDER BY o.status IN ('delivered', 'cancelled'), COALESCE(o.actual_delivery_time, o.order_date) DESC
 		LIMIT $2`, riderUserID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("rider trips: %w", err)
@@ -787,7 +788,7 @@ func (r *DeliveryRepository) RiderTrips(ctx context.Context, riderUserID string,
 				on := !t.DeliveredAt.After(*t.PromisedAt)
 				t.OnTime = &on
 			}
-		} else {
+		} else if t.Status == "cancelled" {
 			t.Tip = 0
 		}
 		trips = append(trips, t)

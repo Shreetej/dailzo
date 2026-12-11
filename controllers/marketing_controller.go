@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"log"
+	"strings"
 
 	"dailzo/models"
 	"dailzo/pkg/response"
@@ -27,10 +28,11 @@ func (c *MarketingController) GetDiscounts(ctx *fiber.Ctx) error {
 	}
 	// The public list is what customers may use: live codes only, without
 	// how often each was used or how much it gave away (a store's business,
-	// shown only to it under /vendor/marketing).
+	// shown only to it under /vendor/marketing). A discount that runs only
+	// at some hours is left out outside them; checkout refuses it then too.
 	out := discounts[:0]
 	for _, d := range discounts {
-		if d.Status != "active" {
+		if d.Status != "active" || !d.AvailableNow {
 			continue
 		}
 		d.Uses, d.Given = 0, 0
@@ -110,6 +112,18 @@ func (c *MarketingController) CreateDiscount(ctx *fiber.Ctx) error {
 
 	// The server names the code's record and counts its uses.
 	discount.ID, discount.Uses, discount.Given = "", 0, 0
+	// Hours: checked and tidied like a dish's times. No slots means no limit.
+	if discount.ActiveTimes != nil {
+		if len(discount.ActiveTimes.Slots) == 0 {
+			discount.ActiveTimes = nil
+		} else {
+			times, err := discount.ActiveTimes.Normalize()
+			if err != nil {
+				return response.BadRequest(ctx, strings.TrimPrefix(err.Error(), models.ErrInvalidDishTimes.Error()+": "))
+			}
+			discount.ActiveTimes = &times
+		}
+	}
 	if discount.Status != "active" && discount.Status != "inactive" {
 		discount.Status = ""
 	}

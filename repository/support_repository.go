@@ -295,8 +295,8 @@ func (r *SupportRepository) Resolve(ctx context.Context, id, agentID, note strin
 	return nil
 }
 
-// Queue lists chats for agents by status, oldest hand-off first. With
-// agentID, only that agent's (for "mine").
+// Queue lists chats for agents by status: oldest hand-off first, closed
+// chats newest first. With agentID, only that agent's (for "mine").
 func (r *SupportRepository) Queue(ctx context.Context, status, agentID string) ([]SupportConversationSummary, error) {
 	if err := r.requeueUnanswered(ctx); err != nil {
 		return nil, err
@@ -318,7 +318,13 @@ func (r *SupportRepository) Queue(ctx context.Context, status, agentID string) (
 		q += ` AND c.assigned_agent_id = $2`
 		args = append(args, agentID)
 	}
-	rows, err := r.db.Query(ctx, q+` ORDER BY coalesce(c.handed_off_on, c.created_on) LIMIT 200`, args...)
+	// Open chats: longest waiting first. Closed ones: latest first, or the
+	// cap would hide every chat closed after the first 200.
+	order := ` ORDER BY coalesce(c.handed_off_on, c.created_on)`
+	if status == "resolved" {
+		order = ` ORDER BY coalesce(c.resolved_on, c.last_updated_on) DESC`
+	}
+	rows, err := r.db.Query(ctx, q+order+` LIMIT 200`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("support queue: %w", err)
 	}

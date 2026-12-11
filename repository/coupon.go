@@ -121,7 +121,7 @@ func resolveCoupon(
 
 	rows, err := q.Query(ctx, `
 		SELECT id, restaurant_id, code, type, segment, percent, flat_amount,
-		       min_order_value, capping_amount, start_date, end_date, status
+		       min_order_value, capping_amount, start_date, end_date, status, active_times
 		FROM discount_campaigns
 		WHERE upper(code) = upper($1)
 		  AND status = 'active'
@@ -138,12 +138,22 @@ func resolveCoupon(
 	var campaigns []models.DiscountCampaign
 	for rows.Next() {
 		var d models.DiscountCampaign
+		var times []byte
 		if err := rows.Scan(
 			&d.ID, &d.RestaurantID, &d.Code, &d.Type, &d.Segment, &d.Percent,
 			&d.FlatAmount, &d.MinOrderValue, &d.CappingAmount, &d.StartDate,
-			&d.EndDate, &d.Status,
+			&d.EndDate, &d.Status, &times,
 		); err != nil {
 			return AppliedCoupon{}, fmt.Errorf("failed to read coupon: %w", err)
+		}
+		// A discount that runs only at some hours applies only inside them.
+		// Outside, it is "invalid" like an expired code: the customer app
+		// knows that reason, and the public list hides it then anyway.
+		if d.ActiveTimes, err = models.ParseDishTimes(times); err != nil {
+			return AppliedCoupon{}, fmt.Errorf("failed to read coupon %s: %w", d.ID, err)
+		}
+		if d.ActiveTimes != nil && !d.ActiveTimes.AvailableAt(now, models.MarketLocation()) {
+			continue
 		}
 		campaigns = append(campaigns, d)
 	}

@@ -20,6 +20,11 @@ type DiscountCampaign struct {
 	StartDate     string  `json:"start_date"`
 	EndDate       *string `json:"end_date"`
 	Status        string  `json:"status"` // active | upcoming | inactive
+	// ActiveTimes limits the discount to some days and hours ("Sun–Thu,
+	// 3 to 6 PM"), in the market's time. Nil: whenever the store is open.
+	ActiveTimes *DishTimes `json:"active_times,omitempty"`
+	// Read-only: whether it can be used right now, and when it next can.
+	DishAvailability
 	// Read-only: orders placed with this code and the discount they got.
 	Uses  int     `json:"uses"`
 	Given float64 `json:"given"`
@@ -38,9 +43,12 @@ type AdCampaign struct {
 	OutletIDs       []string `json:"outlet_ids"`
 	StartDate       string   `json:"start_date"`
 	DurationDays    int      `json:"duration_days"`
-	BudgetLine      string   `json:"budget_line"`
-	Clicks          int      `json:"clicks"`
-	Spend           int      `json:"spend"`
+	// EndDate is read-only: the last day it runs, from the start date and
+	// the number of days ("" when the start date can't be read).
+	EndDate    string `json:"end_date"`
+	BudgetLine string `json:"budget_line"`
+	Clicks     int    `json:"clicks"`
+	Spend      int    `json:"spend"`
 }
 
 // AdPack is a predefined quick-setup campaign pack.

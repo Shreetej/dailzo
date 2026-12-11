@@ -2,7 +2,9 @@ package controllers
 
 import (
 	"errors"
+	"strconv"
 	"strings"
+	"time"
 
 	"dailzo/pkg/response"
 	"dailzo/repository"
@@ -43,6 +45,7 @@ func controlError(ctx *fiber.Ctx, err error) error {
 		{repository.ErrNotYourOrder, fiber.StatusForbidden, "NOT_YOUR_ORDER"},
 		{repository.ErrNotYourRider, fiber.StatusForbidden, "NOT_YOUR_RIDER"},
 		{repository.ErrBadRules, fiber.StatusBadRequest, "RULES_INVALID"},
+		{repository.ErrBadOrderFilter, fiber.StatusBadRequest, "FILTER_INVALID"},
 		{repository.ErrPartnerNotFound, fiber.StatusNotFound, "PARTNER_NOT_FOUND"},
 		{repository.ErrBadAction, fiber.StatusBadRequest, "ACTION_INVALID"},
 		{repository.ErrActionLive, fiber.StatusConflict, "ACTION_LIVE"},
@@ -85,6 +88,36 @@ func (c *TrdinControlController) Order(ctx *fiber.Ctx) error {
 		return controlError(ctx, err)
 	}
 	v, err := c.orders.Order(ctx.Context(), ctx.Params("id"), now)
+	if err != nil {
+		return controlError(ctx, err)
+	}
+	return response.Success(ctx, v)
+}
+
+// Orders handles GET /admin/orders?q=&filter=all|live|delivered|cancelled|refunds&before=&limit=
+// — every order on Trdin, newest first, found by number, phone, customer or
+// store. before is next_before from the previous page.
+func (c *TrdinControlController) Orders(ctx *fiber.Ctx) error {
+	now, err := c.orders.WallNow(ctx.Context())
+	if err != nil {
+		return controlError(ctx, err)
+	}
+	in := repository.AdminOrderSearch{Query: ctx.Query("q"), Filter: ctx.Query("filter")}
+	if v := ctx.Query("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return response.BadRequest(ctx, "limit must be a positive number")
+		}
+		in.Limit = n
+	}
+	if v := ctx.Query("before"); v != "" {
+		t, err := time.Parse(time.RFC3339Nano, v)
+		if err != nil {
+			return response.BadRequest(ctx, "before must be a time like 2026-12-11T10:02:00Z")
+		}
+		in.Before = &t
+	}
+	v, err := c.orders.SearchOrders(ctx.Context(), in, now)
 	if err != nil {
 		return controlError(ctx, err)
 	}

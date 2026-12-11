@@ -47,10 +47,15 @@ var CancelReasons = []string{"store_not_accepted", "store_cannot_make", "no_ride
 // credentials are present. Nil (as in tests) sends nothing.
 var PushNotify func(token, title, body string) error
 
-// notify pushes to a user's phone, best effort: the action is already done
-// and saved, so a missing token or a push failure doesn't undo it.
+// notify pushes to a user's phone and keeps it in their Notifications list,
+// best effort: the action is already done and saved, so a missing token or a
+// push failure doesn't undo it.
 func notify(ctx context.Context, db queryRowDB, userID, title, body string) {
-	if PushNotify == nil || strings.TrimSpace(userID) == "" {
+	if strings.TrimSpace(userID) == "" {
+		return
+	}
+	remember(ctx, db, userID, notifKind(title, body), title, body)
+	if PushNotify == nil {
 		return
 	}
 	var token string
@@ -301,21 +306,25 @@ type OrderParty struct {
 // customer app sends ("Home"), not a name.
 type OrderControl struct {
 	LiveOrder
-	Now          time.Time       `json:"now"`
-	Store        OrderParty      `json:"store"`
-	Customer     OrderParty      `json:"customer"`
-	Rider        *OrderParty     `json:"rider"`
-	PaidOnline   float64         `json:"paid_online"`
-	PaymentLabel string          `json:"payment_method"`
-	CancelReason string          `json:"cancel_reason,omitempty"`
-	CancelNote   string          `json:"cancel_message,omitempty"`
-	RefundAmount float64         `json:"refund_amount"`
-	RefundPaidBy string          `json:"refund_paid_by,omitempty"`
-	CreditUsed   float64         `json:"credit_used"` // Trdin credit on the order; a cancel gives it back
-	AcceptedAt   *time.Time      `json:"accepted_at"`
-	CancelAsk    *OrderCancelAsk `json:"cancel_ask,omitempty"`
-	History      []OrderEvent    `json:"history"`
-	Can          struct {
+	Now           time.Time       `json:"now"`
+	Store         OrderParty      `json:"store"`
+	Customer      OrderParty      `json:"customer"`
+	Rider         *OrderParty     `json:"rider"`
+	PaidOnline    float64         `json:"paid_online"`
+	PaymentLabel  string          `json:"payment_method"`
+	CancelReason  string          `json:"cancel_reason,omitempty"`
+	CancelNote    string          `json:"cancel_message,omitempty"`
+	CancelledBy   string          `json:"cancelled_by,omitempty"`
+	CancelledRole string          `json:"cancelled_by_role,omitempty"`
+	CancelledOn   *time.Time      `json:"cancelled_on,omitempty"`
+	Refunds       []OrderRefund   `json:"refunds"`
+	RefundAmount  float64         `json:"refund_amount"`
+	RefundPaidBy  string          `json:"refund_paid_by,omitempty"`
+	CreditUsed    float64         `json:"credit_used"` // Trdin credit on the order; a cancel gives it back
+	AcceptedAt    *time.Time      `json:"accepted_at"`
+	CancelAsk     *OrderCancelAsk `json:"cancel_ask,omitempty"`
+	History       []OrderEvent    `json:"history"`
+	Can           struct {
 		Assign  bool `json:"assign"`
 		Reoffer bool `json:"reoffer"`
 		Release bool `json:"release"`
@@ -357,16 +366,21 @@ func (r *OrderControlRepository) Order(ctx context.Context, id string, now time.
   coalesce(o.user_id, ''), coalesce(nullif(trim(concat_ws(' ', u.first_name, u.last_name)), ''), ''),
   coalesce(o.delivery_address, ''), coalesce(o.payment_method, ''), o.accepted_at, coalesce(o.cancel_reason, ''),
   coalesce(o.cancel_message, ''), o.cancelled_on, coalesce(o.refund_amount, 0)::float8, coalesce(o.refund_paid_by, ''),
-  (`+paidOnlineSQL+`), coalesce(o.credit_used, 0)::float8, o.cancel_asked_on, coalesce(o.cancel_ask_reason, '')
+  (`+paidOnlineSQL+`), coalesce(o.credit_used, 0)::float8, o.cancel_asked_on, coalesce(o.cancel_ask_reason, ''),
+  coalesce(o.cancelled_by, ''), `+cancelledRoleSQL+`
 FROM orders o
 LEFT JOIN restaurants rs ON rs.id = o.restaurant_id
 LEFT JOIN grocery_profiles g ON o.restaurant_id IS NULL AND g.id = o.outlet_id
 LEFT JOIN users u ON u.id = o.user_id
 WHERE o.id = $1`, id).Scan(&out.Store.ID, &out.Store.UserID, &out.Customer.UserID, &out.Customer.Name,
 		&out.Customer.Address, &out.PaymentLabel, &acceptedAt, &out.CancelReason, &out.CancelNote, &cancelledOn,
-		&out.RefundAmount, &out.RefundPaidBy, &paid, &out.CreditUsed, &askedOn, &askReason)
+		&out.RefundAmount, &out.RefundPaidBy, &paid, &out.CreditUsed, &askedOn, &askReason, &out.CancelledBy, &out.CancelledRole)
 	if err != nil {
 		return out, fmt.Errorf("read order: %w", err)
+	}
+	out.CancelledOn = cancelledOn
+	if out.Refunds, err = orderRefunds(ctx, r.db, id); err != nil {
+		return out, err
 	}
 	out.PaidOnline = math.Round(paid*100) / 100
 	out.AcceptedAt = acceptedAt
@@ -390,6 +404,42 @@ WHERE o.id = $1`, id).Scan(&out.Store.ID, &out.Store.UserID, &out.Customer.UserI
 	out.Can.Release = open && out.RiderID != ""
 	out.Can.Cancel = open
 	return out, nil
+}
+
+// OrderRefund is one refund on an order, as admin sees it.
+type OrderRefund struct {
+	ID            string     `json:"id"`
+	Amount        float64    `json:"amount"`
+	Status        string     `json:"status"`
+	Origin        string     `json:"origin,omitempty"` // request | cancel
+	Method        string     `json:"method,omitempty"` // credit | bank, once chosen
+	PaidBy        string     `json:"paid_by,omitempty"`
+	Reason        string     `json:"reason,omitempty"`
+	CreatedOn     time.Time  `json:"created_on"`
+	DecidedOn     *time.Time `json:"decided_on,omitempty"`
+	SentOn        *time.Time `json:"sent_on,omitempty"`
+	BankReference string     `json:"bank_reference,omitempty"`
+}
+
+// orderRefunds lists an order's refunds, oldest first.
+func orderRefunds(ctx context.Context, db rowsQuerier, orderID string) ([]OrderRefund, error) {
+	rows, err := db.Query(ctx, `SELECT id, amount::float8, status, coalesce(origin, ''), coalesce(method, ''),
+  coalesce(paid_by, ''), coalesce(reason, ''), created_on, decided_on, sent_on, coalesce(bank_reference, '')
+FROM refunds WHERE order_id = $1 ORDER BY created_on, id`, orderID)
+	if err != nil {
+		return nil, fmt.Errorf("order refunds: %w", err)
+	}
+	defer rows.Close()
+	out := []OrderRefund{}
+	for rows.Next() {
+		var f OrderRefund
+		if err := rows.Scan(&f.ID, &f.Amount, &f.Status, &f.Origin, &f.Method, &f.PaidBy, &f.Reason, &f.CreatedOn,
+			&f.DecidedOn, &f.SentOn, &f.BankReference); err != nil {
+			return nil, fmt.Errorf("read refund: %w", err)
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
 }
 
 func riderParty(ctx context.Context, db queryRowDB, riderUserID string) (OrderParty, error) {

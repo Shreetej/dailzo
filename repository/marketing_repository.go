@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -28,7 +29,7 @@ func (r *MarketingRepository) GetDiscounts(ctx context.Context, ownerID string) 
 	// uses/given: orders placed with the code at the campaign's restaurant.
 	query := `SELECT dc.id, dc.restaurant_id, dc.code, dc.type, dc.segment, dc.percent, dc.flat_amount,
 	                 dc.min_order_value, dc.capping_amount, dc.start_date, dc.end_date, dc.status,
-	                 coalesce(u.uses, 0), coalesce(u.given, 0)
+	                 dc.active_times, coalesce(u.uses, 0), coalesce(u.given, 0)
 	          FROM discount_campaigns dc
 	          LEFT JOIN LATERAL (
 	            SELECT count(*)::int AS uses, coalesce(sum(o.discount_amount), 0)::float8 AS given
@@ -50,16 +51,22 @@ func (r *MarketingRepository) GetDiscounts(ctx context.Context, ownerID string) 
 	}
 	defer rows.Close()
 
+	now := time.Now()
 	discounts := []models.DiscountCampaign{}
 	for rows.Next() {
 		var d models.DiscountCampaign
+		var times []byte
 		if err := rows.Scan(
 			&d.ID, &d.RestaurantID, &d.Code, &d.Type, &d.Segment, &d.Percent,
 			&d.FlatAmount, &d.MinOrderValue, &d.CappingAmount, &d.StartDate,
-			&d.EndDate, &d.Status, &d.Uses, &d.Given,
+			&d.EndDate, &d.Status, &times, &d.Uses, &d.Given,
 		); err != nil {
 			return nil, err
 		}
+		if d.ActiveTimes, err = models.ParseDishTimes(times); err != nil {
+			return nil, fmt.Errorf("discount %s: %w", d.ID, err)
+		}
+		d.DishAvailability = models.Availability(d.ActiveTimes, now, models.MarketLocation())
 		discounts = append(discounts, d)
 	}
 	return discounts, rows.Err()
@@ -73,18 +80,33 @@ func (r *MarketingRepository) CreateDiscount(ctx context.Context, d models.Disco
 		d.Status = "upcoming"
 	}
 
+	// The controller has already checked and normalised ActiveTimes.
+	var times []byte
+	if d.ActiveTimes != nil {
+		b, err := json.Marshal(d.ActiveTimes)
+		if err != nil {
+			return d, fmt.Errorf("encode discount times: %w", err)
+		}
+		times = b
+	}
+
 	query := `INSERT INTO discount_campaigns
 	          (id, restaurant_id, code, type, segment, percent, flat_amount,
 	           min_order_value, capping_amount, start_date, end_date, status,
-	           created_on, last_updated_on)
-	          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)`
+	           active_times, created_on, last_updated_on)
+	          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $14)`
 
+	now := time.Now()
 	_, err := r.db.Exec(ctx, query,
 		d.ID, d.RestaurantID, d.Code, d.Type, d.Segment, d.Percent, d.FlatAmount,
 		d.MinOrderValue, d.CappingAmount, d.StartDate, d.EndDate, d.Status,
-		time.Now(),
+		times, now,
 	)
-	return d, err
+	if err != nil {
+		return d, err
+	}
+	d.DishAvailability = models.Availability(d.ActiveTimes, now, models.MarketLocation())
+	return d, nil
 }
 
 // ownerID: as for GetDiscounts.
@@ -116,6 +138,7 @@ func (r *MarketingRepository) GetAdCampaigns(ctx context.Context, ownerID string
 		); err != nil {
 			return nil, err
 		}
+		a.EndDate = adEndDate(a.StartDate, a.DurationDays)
 		ads = append(ads, a)
 	}
 	return ads, rows.Err()
@@ -143,6 +166,7 @@ func (r *MarketingRepository) CreateAdCampaign(ctx context.Context, a models.AdC
 		a.Timeslot, a.OutletIDs, a.StartDate, a.DurationDays, a.BudgetLine,
 		a.Clicks, a.Spend, time.Now(),
 	)
+	a.EndDate = adEndDate(a.StartDate, a.DurationDays)
 	return a, err
 }
 
@@ -269,4 +293,19 @@ func (r *MarketingRepository) AdCampaignOwnedBy(ctx context.Context, id, userID 
 // customer, the store that sells it, or its rider.
 func (r *MarketingRepository) OrderParts(ctx context.Context, orderID, userID string) (found, customer, seller, rider bool, err error) {
 	return orderParts(ctx, r.db, orderID, userID)
+}
+
+// adEndDate is the last day an ad runs: it starts on startDate (YYYY-MM-DD,
+// or an ISO time that begins with one) and runs for days days, so 30 days
+// from 12 Dec ends on 10 Jan. "" when the start can't be read or no length
+// is set.
+func adEndDate(startDate string, days int) string {
+	if days <= 0 || len(startDate) < 10 {
+		return ""
+	}
+	start, err := time.Parse("2006-01-02", startDate[:10])
+	if err != nil {
+		return ""
+	}
+	return start.AddDate(0, 0, days-1).Format("2006-01-02")
 }
