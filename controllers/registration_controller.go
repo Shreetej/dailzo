@@ -264,7 +264,7 @@ func (c *RegistrationController) MyBusiness(ctx *fiber.Ctx) error {
 	b, err := c.repo.MyBusiness(ctx.Context(), userID)
 	switch {
 	case errors.Is(err, repository.ErrBusinessNotFound):
-		return response.NotFound(ctx, "no restaurant on this account")
+		return response.NotFound(ctx, "no store on this account")
 	case err != nil:
 		return response.InternalError(ctx, "could not fetch the business profile")
 	}
@@ -287,7 +287,7 @@ func (c *RegistrationController) UpdateMyBusiness(ctx *fiber.Ctx) error {
 	case errors.Is(err, repository.ErrInvalidBusiness):
 		return response.BadRequest(ctx, err.Error())
 	case errors.Is(err, repository.ErrBusinessNotFound):
-		return response.NotFound(ctx, "no restaurant on this account")
+		return response.NotFound(ctx, "no store on this account")
 	case err != nil:
 		return response.InternalError(ctx, "could not save the business profile")
 	}

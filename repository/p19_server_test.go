@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -222,5 +223,86 @@ func TestOwnerOptionGroupsScoped(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Fatalf("a stranger sees %d choice groups", len(got))
+	}
+}
+
+// A grocery store's business profile comes back, and saves, like a
+// restaurant's.
+func TestGroceryBusinessProfile(t *testing.T) {
+	pool := testDB(t)
+	ctx := context.Background()
+	repo := NewRegistrationRepository(pool)
+	uid, gid := GetIdToRecord("GBUSR"), GetIdToRecord("GROCT")
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = pool.Exec(bg, `DELETE FROM grocery_profiles WHERE id = $1`, gid)
+		_, _ = pool.Exec(bg, `DELETE FROM users WHERE id = $1`, uid)
+	})
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, username, user_type) VALUES ($1, $1, 'grocery')`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO grocery_profiles (id, user_id, store_name, owner_name, phone, store_type, store_size, service_area,
+	  city, bank_details, created_on) VALUES ($1, $2, 'Test Mart', 'Test Owner', '+966500000000', 'supermarket', 'small', '3 km', 'Riyadh',
+	  '{"bank_name":"Al Rajhi","iban":"SA0380000000608010167519"}', now())`, gid, uid); err != nil {
+		t.Fatal(err)
+	}
+	b, err := repo.MyBusiness(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Kind != "grocery" || b.Name != "Test Mart" || b.BankLast4 != "7519" || b.ServiceArea != "3 km" {
+		t.Fatalf("profile = %+v", b)
+	}
+	size, area, bad := "large", "7", "cafe"
+	if err := repo.UpdateMyBusiness(ctx, uid, BusinessChanges{StoreSize: &size, ServiceArea: &area}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ = repo.MyBusiness(ctx, uid); b.StoreSize != "large" || b.ServiceArea != "7 km" {
+		t.Fatalf("after save = %+v", b)
+	}
+	if err := repo.UpdateMyBusiness(ctx, uid, BusinessChanges{Type: &bad}); !errors.Is(err, ErrInvalidBusiness) {
+		t.Fatalf("a restaurant type on a grocery store: %v", err)
+	}
+}
+
+func TestAdRunsOn(t *testing.T) {
+	a := models.AdCampaign{StartDate: "2026-12-12", EndDate: "2027-01-10"}
+	for day, want := range map[string]bool{"2026-12-11": false, "2026-12-12": true, "2027-01-10": true, "2027-01-11": false} {
+		if got := AdRunsOn(a, day); got != want {
+			t.Errorf("AdRunsOn(%s) = %v, want %v", day, got, want)
+		}
+	}
+	if !AdRunsOn(models.AdCampaign{StartDate: "12/12/2026"}, "2026-01-01") {
+		t.Error("an ad whose dates can't be read should run")
+	}
+}
+
+// A running ad can be paused and resumed; a stopped one can't come back.
+func TestAdPauseResume(t *testing.T) {
+	pool := testDB(t)
+	ctx := context.Background()
+	repo := NewMarketingRepository(pool)
+	a, err := repo.CreateAdCampaign(ctx, models.AdCampaign{Kind: "custom", Name: "Test ad", StartDate: "2026-12-12", DurationDays: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM ad_campaigns WHERE id = $1`, a.ID) })
+	if a.Status != "active" || a.EndDate != "2026-12-18" {
+		t.Fatalf("new ad = %s ending %s, want active ending 2026-12-18", a.Status, a.EndDate)
+	}
+	if err := repo.PauseAdCampaign(ctx, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.PauseAdCampaign(ctx, a.ID); !errors.Is(err, ErrAdState) {
+		t.Fatalf("pausing twice: %v", err)
+	}
+	if err := repo.ResumeAdCampaign(ctx, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.StopAdCampaign(ctx, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResumeAdCampaign(ctx, a.ID); !errors.Is(err, ErrAdState) {
+		t.Fatalf("resuming a stopped ad: %v", err)
 	}
 }

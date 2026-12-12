@@ -40,6 +40,12 @@ type BusinessProfile struct {
 	Email         string    `json:"email"`
 	City          string    `json:"city"`
 	Pincode       string    `json:"pincode"`
+	// Kind is restaurant or grocery. A grocery store has no cuisines, cover
+	// photo or delivery time; it has a store size, delivery area and address.
+	Kind        string `json:"kind"`
+	Address     string `json:"address,omitempty"`
+	StoreSize   string `json:"store_size,omitempty"`
+	ServiceArea string `json:"service_area,omitempty"`
 }
 
 // BusinessChanges are the profile fields a partner may change themselves.
@@ -52,12 +58,18 @@ type BusinessChanges struct {
 	Phone        *string  `json:"phone"`
 	City         *string  `json:"city"`
 	Pincode      *string  `json:"pincode"`
+	// Grocery stores only.
+	StoreSize   *string `json:"store_size"`
+	ServiceArea *string `json:"service_area"`
 }
 
 var (
 	deliveryTimeRe = regexp.MustCompile(`^\d{1,3}(-\d{1,3})?$`)
 	phoneRe        = regexp.MustCompile(`^\+?[0-9 ]{6,16}$`)
 	businessTypes  = map[string]bool{"dine_in": true, "delivery_only": true, "cloud_kitchen": true, "cafe": true}
+	groceryTypes   = map[string]bool{"supermarket": true, "mini_market": true, "hypermarket": true, "specialty": true, "pharmacy": true}
+	storeSizes     = map[string]bool{"small": true, "medium": true, "large": true}
+	serviceAreaRe  = regexp.MustCompile(`^([1-9]|[1-2][0-9]|30)( ?km)?$`)
 )
 
 func (c BusinessChanges) validate() error {
@@ -71,8 +83,11 @@ func (c BusinessChanges) validate() error {
 			}
 		}
 	}
-	if c.Type != nil && !businessTypes[*c.Type] {
-		return fmt.Errorf("%w: type %q", ErrInvalidBusiness, *c.Type)
+	if c.StoreSize != nil && !storeSizes[*c.StoreSize] {
+		return fmt.Errorf("%w: store size %q", ErrInvalidBusiness, *c.StoreSize)
+	}
+	if c.ServiceArea != nil && !serviceAreaRe.MatchString(strings.TrimSpace(*c.ServiceArea)) {
+		return fmt.Errorf("%w: delivery area of 1 to 30 km", ErrInvalidBusiness)
 	}
 	if c.DeliveryTime != nil && !deliveryTimeRe.MatchString(strings.TrimSpace(*c.DeliveryTime)) {
 		return fmt.Errorf("%w: delivery time like 20-25", ErrInvalidBusiness)
@@ -117,11 +132,13 @@ ORDER BY rs.created_on LIMIT 1`, userID).Scan(
 		&b.ID, &b.Name, &cuisines, &b.DeliveryTime, &b.ImagePath, &b.Rating, &b.TotalRatings, &b.KYCStatus,
 		&bank, &b.CommissionPct, &b.Since, &phone, &email, &payload, &regBank)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return b, ErrBusinessNotFound
+		// No restaurant: a grocery store has the same page.
+		return r.myGrocery(ctx, userID)
 	}
 	if err != nil {
 		return b, fmt.Errorf("my business: %w", err)
 	}
+	b.Kind = "restaurant"
 	b.Cuisines = []string{}
 	for _, c := range strings.Split(cuisines, ",") {
 		if t := strings.TrimSpace(c); t != "" {
@@ -176,10 +193,13 @@ func (r *RegistrationRepository) UpdateMyBusiness(ctx context.Context, userID st
 	var id string
 	err = tx.QueryRow(ctx, `SELECT id FROM restaurants WHERE trim(created_by) = trim($1) ORDER BY created_on LIMIT 1`, userID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrBusinessNotFound
+		return r.updateGrocery(ctx, tx, userID, c)
 	}
 	if err != nil {
 		return fmt.Errorf("update business: %w", err)
+	}
+	if c.Type != nil && !businessTypes[*c.Type] {
+		return fmt.Errorf("%w: type %q", ErrInvalidBusiness, *c.Type)
 	}
 
 	var cuisines *string
@@ -230,6 +250,82 @@ WHERE user_id = $1`, userID, string(pj)); err != nil {
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("update business: %w", err)
+	}
+	return nil
+}
+
+// myGrocery is MyBusiness for a grocery store: the same profile, with the
+// store's type, size, delivery area and address instead of cuisines.
+func (r *RegistrationRepository) myGrocery(ctx context.Context, userID string) (BusinessProfile, error) {
+	b := BusinessProfile{Kind: "grocery", Cuisines: []string{}}
+	var bank []byte
+	err := r.db.QueryRow(ctx, `
+SELECT g.id, coalesce(g.store_name, ''), coalesce(g.store_type, ''), coalesce(g.rating, 0)::float8,
+       coalesce(g.kyc_status, ''), coalesce(g.bank_details, '{}'::jsonb), coalesce(g.commission_rate, 15)::float8,
+       g.created_on, coalesce(g.owner_name, ''), coalesce(g.phone, ''), coalesce(g.email, ''),
+       coalesce(g.city, ''), coalesce(g.pincode, ''), coalesce(g.address, ''), coalesce(g.store_size, ''),
+       coalesce(g.service_area, ''),
+       (SELECT count(*)::int FROM ratings rt JOIN orders o ON o.id = rt.order_id
+         WHERE o.outlet_id = g.id AND rt.entity_type IN ('restaurant', 'grocery', 'store'))
+FROM grocery_profiles g WHERE trim(g.user_id) = trim($1)
+ORDER BY g.created_on LIMIT 1`, userID).Scan(
+		&b.ID, &b.Name, &b.Type, &b.Rating, &b.KYCStatus, &bank, &b.CommissionPct, &b.Since, &b.OwnerName,
+		&b.Phone, &b.Email, &b.City, &b.Pincode, &b.Address, &b.StoreSize, &b.ServiceArea, &b.TotalRatings)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return b, ErrBusinessNotFound
+	}
+	if err != nil {
+		return b, fmt.Errorf("my grocery store: %w", err)
+	}
+	var bd map[string]any
+	if json.Unmarshal(bank, &bd) == nil {
+		acct, _ := bd["account_number"].(string)
+		if acct == "" {
+			acct, _ = bd["iban"].(string)
+		}
+		if acct = strings.TrimSpace(acct); acct != "" {
+			name, _ := bd["bank_name"].(string)
+			b.HasBank, b.BankName = true, strings.TrimSpace(name)
+			if len(acct) >= 4 {
+				b.BankLast4 = acct[len(acct)-4:]
+			}
+		}
+	}
+	return b, nil
+}
+
+// updateGrocery saves a grocery store's own changes: type, size, delivery
+// area, phone, city and postcode (cuisines, cover and delivery time are a
+// restaurant's).
+func (r *RegistrationRepository) updateGrocery(ctx context.Context, tx pgx.Tx, userID string, c BusinessChanges) error {
+	if c.Type != nil && !groceryTypes[*c.Type] {
+		return fmt.Errorf("%w: store type %q", ErrInvalidBusiness, *c.Type)
+	}
+	trim := func(p *string) *string {
+		if p == nil {
+			return nil
+		}
+		t := strings.TrimSpace(*p)
+		return &t
+	}
+	area := trim(c.ServiceArea)
+	if area != nil {
+		a := strings.TrimSpace(strings.TrimSuffix(*area, "km")) + " km"
+		area = &a
+	}
+	tag, err := tx.Exec(ctx, `
+UPDATE grocery_profiles SET store_type = coalesce($2, store_type), store_size = coalesce($3, store_size),
+       service_area = coalesce($4, service_area), phone = coalesce($5, phone), city = coalesce($6, city),
+       pincode = coalesce($7, pincode), last_updated_on = now(), last_modified_by = $1
+WHERE trim(user_id) = trim($1)`, userID, c.Type, c.StoreSize, area, trim(c.Phone), trim(c.City), trim(c.Pincode))
+	if err != nil {
+		return fmt.Errorf("update grocery store: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrBusinessNotFound
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("update grocery store: %w", err)
 	}
 	return nil
 }

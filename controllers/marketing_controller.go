@@ -1,8 +1,11 @@
 package controllers
 
 import (
+	"context"
+	"errors"
 	"log"
 	"strings"
+	"time"
 
 	"dailzo/models"
 	"dailzo/pkg/response"
@@ -153,9 +156,10 @@ func (c *MarketingController) GetAdCampaigns(ctx *fiber.Ctx) error {
 	}
 	// Public: running campaigns without their cost, spend or clicks, which
 	// are the store's own business (see /vendor/marketing/ads).
+	today := time.Now().In(models.MarketLocation()).Format("2006-01-02")
 	out := ads[:0]
 	for _, a := range ads {
-		if a.Status != "active" {
+		if a.Status != "active" || !repository.AdRunsOn(a, today) {
 			continue
 		}
 		a.Cpc, a.BudgetLine, a.Clicks, a.Spend = 0, "", 0, 0
@@ -219,6 +223,52 @@ func (c *MarketingController) StopAdCampaign(ctx *fiber.Ctx) error {
 		return response.NotFound(ctx, "ad campaign not found")
 	}
 	return response.SuccessWithMessage(ctx, "Ad campaign stopped", nil)
+}
+
+// ownAd checks the caller may change ad id; false after writing the answer.
+func (c *MarketingController) ownAd(ctx *fiber.Ctx, id string) (bool, error) {
+	if id == "" {
+		return false, response.BadRequest(ctx, "campaign id is required")
+	}
+	if t, _ := ctx.Locals("user_type").(string); t == "admin" {
+		return true, nil
+	}
+	found, owned, err := c.repo.AdCampaignOwnedBy(ctx.Context(), id, userID(ctx))
+	if err != nil {
+		return false, response.InternalError(ctx, "could not check the campaign")
+	}
+	if !found {
+		return false, response.NotFound(ctx, "ad campaign not found")
+	}
+	if !owned {
+		return false, response.Forbidden(ctx, "you can only change your own campaigns")
+	}
+	return true, nil
+}
+
+// POST /marketing/ads/:id/pause — hides a running ad until it is resumed.
+func (c *MarketingController) PauseAdCampaign(ctx *fiber.Ctx) error {
+	return c.moveAd(ctx, c.repo.PauseAdCampaign, "Ad paused")
+}
+
+// POST /marketing/ads/:id/resume — shows a paused ad again.
+func (c *MarketingController) ResumeAdCampaign(ctx *fiber.Ctx) error {
+	return c.moveAd(ctx, c.repo.ResumeAdCampaign, "Ad running again")
+}
+
+func (c *MarketingController) moveAd(ctx *fiber.Ctx, move func(context.Context, string) error, done string) error {
+	id := ctx.Params("id")
+	if ok, err := c.ownAd(ctx, id); !ok {
+		return err
+	}
+	if err := move(ctx.Context(), id); err != nil {
+		if errors.Is(err, repository.ErrAdState) {
+			return response.Error(ctx, fiber.StatusConflict, "AD_STATE", err.Error())
+		}
+		log.Printf("change ad %s: %v", id, err)
+		return response.InternalError(ctx, "could not change the ad")
+	}
+	return response.SuccessWithMessage(ctx, done, nil)
 }
 
 // GET /marketing/ads/packs

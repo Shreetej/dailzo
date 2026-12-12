@@ -403,6 +403,8 @@ func main() {
 	v1.Get("/marketing/ads", marketingController.GetAdCampaigns)
 	v1.Post("/marketing/ads", jwtHandler, marketingController.CreateAdCampaign)
 	v1.Post("/marketing/ads/:id/stop", jwtHandler, marketingController.StopAdCampaign)
+	v1.Post("/marketing/ads/:id/pause", jwtHandler, marketingController.PauseAdCampaign)
+	v1.Post("/marketing/ads/:id/resume", jwtHandler, marketingController.ResumeAdCampaign)
 	v1.Get("/marketing/ads/packs", marketingController.GetAdPacks)
 	v1.Get("/vendor/marketing/discounts", jwtHandler, marketingController.GetMyDiscounts)
 	v1.Get("/vendor/marketing/ads", jwtHandler, marketingController.GetMyAdCampaigns)

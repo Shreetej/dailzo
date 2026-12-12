@@ -150,8 +150,9 @@ func (r *MarketingRepository) CreateAdCampaign(ctx context.Context, a models.AdC
 	if a.ID == "" {
 		a.ID = GetIdToRecord("ADCP")
 	}
-	if a.Status == "" {
-		a.Status = "upcoming"
+	// Its dates decide when customers see it; "upcoming" was never started.
+	if a.Status == "" || a.Status == "upcoming" {
+		a.Status = "active"
 	}
 	if a.OutletIDs == nil {
 		a.OutletIDs = []string{}
@@ -320,4 +321,41 @@ func adEndDate(startDate string, days int) string {
 		return ""
 	}
 	return start.AddDate(0, 0, days-1).Format("2006-01-02")
+}
+
+// ErrAdState is returned when an ad can't be paused or resumed from the
+// state it is in (a stopped ad stays stopped).
+var ErrAdState = errors.New("the ad can't be changed from its current state")
+
+// PauseAdCampaign hides a running ad from customers until it is resumed.
+func (r *MarketingRepository) PauseAdCampaign(ctx context.Context, id string) error {
+	return r.moveAd(ctx, id, []string{"active", "upcoming"}, "paused")
+}
+
+// ResumeAdCampaign shows a paused ad again.
+func (r *MarketingRepository) ResumeAdCampaign(ctx context.Context, id string) error {
+	return r.moveAd(ctx, id, []string{"paused"}, "active")
+}
+
+func (r *MarketingRepository) moveAd(ctx context.Context, id string, from []string, to string) error {
+	tag, err := r.db.Exec(ctx, `UPDATE ad_campaigns SET status = $3, last_updated_on = now()
+WHERE id = $1 AND status = ANY($2)`, id, from, to)
+	if err != nil {
+		return fmt.Errorf("change ad %s: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrAdState
+	}
+	return nil
+}
+
+// AdRunsOn says whether an ad's dates include day (YYYY-MM-DD, the market's
+// date). An ad whose dates can't be read runs, as before.
+func AdRunsOn(a models.AdCampaign, day string) bool {
+	if len(a.StartDate) >= 10 {
+		if _, err := time.Parse("2006-01-02", a.StartDate[:10]); err == nil && day < a.StartDate[:10] {
+			return false
+		}
+	}
+	return a.EndDate == "" || day <= a.EndDate
 }
