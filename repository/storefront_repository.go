@@ -374,6 +374,78 @@ func linesType(cart []map[string]any) string {
 // ErrBadVariant: the variant isn't one of the product's own, offered now.
 var ErrBadVariant = errors.New("this option isn't available for the product")
 
+// BadChoicesError: the picked options break a group's rule (a required group
+// left empty, or more than one pick where only one is allowed).
+type BadChoicesError struct{ Group string }
+
+func (e *BadChoicesError) Error() string { return e.Group }
+
+// checkOptionChoices checks picks against the product's live option groups.
+// Ids that are not (or no longer) offered are left out at checkout, as
+// before, so they don't fail here.
+func (r *StorefrontRepository) checkOptionChoices(ctx context.Context, productID string, picked []string) error {
+	rows, err := r.db.Query(ctx, `
+		SELECT g.id, g.name, g.selection, g.is_required, o.id
+		FROM product_option_groups g
+		LEFT JOIN product_options o
+		  ON o.group_id = g.id AND o.is_active AND o.removed_at IS NULL
+		WHERE trim(g.product_id) = trim($1) AND g.is_active AND g.removed_at IS NULL`, productID)
+	if err != nil {
+		return fmt.Errorf("read option groups: %w", err)
+	}
+	defer rows.Close()
+	type group struct {
+		name     string
+		single   bool
+		required bool
+		hasOpts  bool
+	}
+	groups := map[string]*group{}
+	optGroup := map[string]string{}
+	for rows.Next() {
+		var gid, name, sel string
+		var req bool
+		var oid *string
+		if err := rows.Scan(&gid, &name, &sel, &req, &oid); err != nil {
+			return fmt.Errorf("read option groups: %w", err)
+		}
+		g := groups[gid]
+		if g == nil {
+			g = &group{name: name, single: sel == "single", required: req}
+			groups[gid] = g
+		}
+		if oid != nil {
+			g.hasOpts = true
+			optGroup[strings.TrimSpace(*oid)] = gid
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read option groups: %w", err)
+	}
+	count := map[string]int{}
+	seen := map[string]bool{}
+	for _, raw := range picked {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if gid, ok := optGroup[id]; ok {
+			count[gid]++
+		}
+	}
+	for gid, g := range groups {
+		if g.single && count[gid] > 1 {
+			return &BadChoicesError{Group: "pick one " + g.name}
+		}
+		// A required group with nothing left to pick can't be kept.
+		if g.required && g.hasOpts && count[gid] == 0 {
+			return &BadChoicesError{Group: "pick " + g.name}
+		}
+	}
+	return nil
+}
+
 // AddCartItem upserts a line. Two lines for the same product with different
 // option selections are different lines, so the selection participates in the
 // conflict key alongside (user, type, product, variant).
@@ -436,6 +508,13 @@ func (r *StorefrontRepository) AddCartItem(
 		if !ok {
 			return "", ErrBadVariant
 		}
+	}
+
+	// The choices must keep the store's rules: one pick in a pick-one group
+	// (size), and a pick in every required group. The app checks too, but
+	// the server took a dish with no size, or both Regular and Large.
+	if err := r.checkOptionChoices(ctx, productID, selectedOptionIDs); err != nil {
+		return "", err
 	}
 
 	if cartType == "food" {
@@ -945,7 +1024,9 @@ const orderSelectColumns = `
 		       o.stock_asked_on, o.stock_answer, o.stock_items,
 		       (SELECT nullif(trim(concat_ws(' ', nullif(trim(u.first_name), ''),
 		                 CASE WHEN nullif(trim(u.last_name), '') IS NULL THEN NULL
-		                      ELSE left(trim(u.last_name), 1) || '.' END)), '')
+		                      -- An Arabic surname's initial skips "ال" (the): الشمري
+		                      -- is "ش.", not "ا." (which read as "!.").
+		                      ELSE left(coalesce(nullif(regexp_replace(trim(u.last_name), '^ال', ''), ''), trim(u.last_name)), 1) || '.' END)), '')
 		          FROM users u WHERE u.id = o.user_id) AS customer_first_name,
 		       (SELECT count(*)::int FROM orders o2
 		         WHERE o2.user_id = o.user_id AND o2.status <> 'cancelled'

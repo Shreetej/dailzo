@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -232,12 +233,23 @@ type TripsPayoutSummary struct {
 // reconciliation run. Counting items rather than order totals keeps a mixed
 // food-and-grocery order's other seller's items out.
 func (r *AnalyticsRepository) PayoutSummary(ctx context.Context, role, sellerID string) (PayoutSummary, error) {
+	// Only what no weekly statement has covered yet: it added up every
+	// delivered order ever, so once a week was paid, home showed the
+	// store's lifetime earnings as its next payout.
+	var since time.Time
+	if err := r.db.QueryRow(ctx, `SELECT coalesce(max(week_start) + 7, '1970-01-01'::date)::timestamp
+		FROM payout_statements WHERE partner_type IN ('restaurant', 'grocery') AND trim(owner_user_id) = trim($1)`,
+		sellerID).Scan(&since); err != nil {
+		return PayoutSummary{}, fmt.Errorf("payout since: %w", err)
+	}
 	var gross float64
 	if err := r.db.QueryRow(ctx,
 		`SELECT coalesce(sum((e->>'quantity')::int * (e->>'price')::numeric), 0)
 		 FROM orders o CROSS JOIN LATERAL jsonb_array_elements(coalesce(o.items, '[]'::jsonb)) e
 		 JOIN food_products fp ON trim(fp.id) = trim(e->>'product_id') AND fp.kind = $1 AND `+sellerOwns("$2")+`
-		 WHERE lower(o.status) = 'delivered'`, roleToKind(role), sellerID).
+		 WHERE lower(o.status) = 'delivered'
+		   AND coalesce((SELECT max(t.timestamp) FROM delivery_trace_events t WHERE t.order_id = o.id AND t.status = 'delivered'),
+		                o.status_changed_on, o.last_updated_on) >= $3`, roleToKind(role), sellerID, since).
 		Scan(&gross); err != nil {
 		return PayoutSummary{}, err
 	}
@@ -256,12 +268,14 @@ func (r *AnalyticsRepository) PayoutSummary(ctx context.Context, role, sellerID 
 		  SELECT id FROM restaurants WHERE trim(created_by) = trim($1)
 		  UNION SELECT id FROM grocery_profiles WHERE trim(user_id) = trim($1))
 		SELECT (SELECT coalesce(sum(c.refund_amount),0) FROM complaints c
-		    WHERE c.refund_paid_by IN ('restaurant','grocery') AND c.refund_payer_id IN (SELECT id FROM mine))::float8
+		    WHERE c.refund_paid_by IN ('restaurant','grocery') AND c.refund_payer_id IN (SELECT id FROM mine)
+		      AND coalesce(c.resolved_on, c.created_on) >= $2)::float8
 		  + (SELECT coalesce(sum(o.refund_amount),0) FROM orders o
-		    WHERE o.refund_paid_by IN ('restaurant','grocery') AND o.refund_payer_id IN (SELECT id FROM mine))::float8,
+		    WHERE o.refund_paid_by IN ('restaurant','grocery') AND o.refund_payer_id IN (SELECT id FROM mine)
+		      AND coalesce(o.cancelled_on, o.last_updated_on) >= $2)::float8,
 		  EXISTS (SELECT 1 FROM partner_actions a WHERE a.partner_type IN ('restaurant','grocery')
 		    AND a.partner_id IN (SELECT id FROM mine) AND a.action = 'hold_payouts' AND `+liveActionSQL+`)`,
-		sellerID).Scan(&refunds, &held); err != nil {
+		sellerID, since).Scan(&refunds, &held); err != nil {
 		return PayoutSummary{}, fmt.Errorf("payout refunds: %w", err)
 	}
 	net -= refunds
@@ -282,7 +296,7 @@ func (r *AnalyticsRepository) PayoutSummary(ctx context.Context, role, sellerID 
 	}
 	return PayoutSummary{
 		NextPayoutDate: date.Format("2006-01-02"),
-		Amount:         net,
+		Amount:         math.Round(net*100) / 100,
 		Status:         status,
 	}, nil
 }

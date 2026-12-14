@@ -28,7 +28,13 @@ func TestAddCartItem_OneRestaurantPerFoodCart(t *testing.T) {
 		SELECT trim(a.id), trim(a2.id), trim(b.id) FROM food_products a
 		JOIN food_products a2 ON a2.restaurant_id = a.restaurant_id AND a2.id <> a.id
 		JOIN food_products b ON b.restaurant_id <> a.restaurant_id AND b.restaurant_id IS NOT NULL
-		WHERE a.restaurant_id IS NOT NULL LIMIT 1`).Scan(&dishA, &dishA2, &dishB); err != nil {
+		WHERE a.restaurant_id IS NOT NULL
+		  -- Restaurants' dishes with no required choice: those need a pick
+		  -- to be added (grocery items carry an empty restaurant_id).
+		  AND EXISTS (SELECT 1 FROM restaurants r WHERE r.id = a.restaurant_id)
+		  AND EXISTS (SELECT 1 FROM restaurants r WHERE r.id = b.restaurant_id)
+		  AND NOT EXISTS (SELECT 1 FROM product_option_groups g WHERE trim(g.product_id) = trim(a.id) AND g.is_required AND g.is_active AND g.removed_at IS NULL) AND NOT EXISTS (SELECT 1 FROM product_option_groups g WHERE trim(g.product_id) = trim(a2.id) AND g.is_required AND g.is_active AND g.removed_at IS NULL) AND NOT EXISTS (SELECT 1 FROM product_option_groups g WHERE trim(g.product_id) = trim(b.id) AND g.is_required AND g.is_active AND g.removed_at IS NULL)
+		LIMIT 1`).Scan(&dishA, &dishA2, &dishB); err != nil {
 		t.Skipf("need dishes from two restaurants: %v", err)
 	}
 	// Noon on a Wednesday, market time: inside every seeded store's hours,

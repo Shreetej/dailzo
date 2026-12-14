@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"dailzo/models"
 )
 
 // DeliveryAnalyticsRepository powers the delivery-partner intelligence dashboard
@@ -44,12 +46,16 @@ type DeliveryKpi struct {
 // Kpis computes today's earnings + lifetime completion metrics for the partner.
 func (r *DeliveryAnalyticsRepository) Kpis(ctx context.Context, partnerID string) (DeliveryKpi, error) {
 	var delivered, deliveredToday int
+	var tipsToday float64
+	// "Today" is the market's day (Riyadh), not the server's: from midnight
+	// to 3 am it used to count the day before.
 	err := r.db.QueryRow(ctx, `
 		SELECT
-		  count(*) FILTER (WHERE delivery_person_id = $1 AND lower(status) = 'delivered'),
-		  count(*) FILTER (WHERE delivery_person_id = $1 AND lower(status) = 'delivered'
-		                   AND order_date::date = current_date)
-		FROM orders`, partnerID).Scan(&delivered, &deliveredToday)
+		  count(*) FILTER (WHERE lower(status) = 'delivered'),
+		  count(*) FILTER (WHERE lower(status) = 'delivered' AND `+orderMarketDay+` = (now() AT TIME ZONE $2)::date),
+		  coalesce(sum(coalesce(tip, 0)) FILTER (WHERE lower(status) = 'delivered'
+		                   AND `+orderMarketDay+` = (now() AT TIME ZONE $2)::date), 0)::float8
+		FROM orders o WHERE delivery_person_id = $1`, partnerID, models.MarketLocation().String()).Scan(&delivered, &deliveredToday, &tipsToday)
 	if err != nil {
 		return DeliveryKpi{}, err
 	}
@@ -68,7 +74,7 @@ func (r *DeliveryAnalyticsRepository) Kpis(ctx context.Context, partnerID string
 	}
 	onlineMinutes := delivered * avgMinutesPerTrip
 	return DeliveryKpi{
-		TodayEarnings:     float64(deliveredToday) * deliveryFeePerTrip,
+		TodayEarnings:     float64(deliveredToday)*deliveryFeePerTrip + tipsToday,
 		CompletedTrips:    delivered,
 		OnlineHours:       fmt.Sprintf("%dh %dm", onlineMinutes/60, onlineMinutes%60),
 		AcceptanceRatePct: acceptance,
@@ -80,40 +86,51 @@ func (r *DeliveryAnalyticsRepository) Kpis(ctx context.Context, partnerID string
 type DeliveryEarning struct {
 	Day    string  `json:"day"`
 	Amount float64 `json:"amount"`
+	// Tips customers added to that day's delivered orders.
+	Tips float64 `json:"tips"`
 }
+
+// orderMarketDay is an order's date in the market's time zone ($2).
+const orderMarketDay = `((o.order_date AT TIME ZONE current_setting('TimeZone')) AT TIME ZONE $2)::date`
 
 // WeeklyEarnings returns a dense 7-day series (oldest→newest) so the chart is
 // never sparse; each day's amount = delivered trips that day × fee.
 func (r *DeliveryAnalyticsRepository) WeeklyEarnings(ctx context.Context, partnerID string) ([]DeliveryEarning, error) {
+	loc := models.MarketLocation()
 	rows, err := r.db.Query(ctx, `
-		SELECT order_date::date AS d, count(*)
-		FROM orders
-		WHERE delivery_person_id = $1 AND lower(status) = 'delivered'
-		  AND order_date >= current_date - interval '6 days'
-		GROUP BY 1`, partnerID)
+		SELECT `+orderMarketDay+` AS d, count(*), coalesce(sum(coalesce(o.tip, 0)), 0)::float8
+		FROM orders o
+		WHERE o.delivery_person_id = $1 AND lower(o.status) = 'delivered'
+		  AND `+orderMarketDay+` >= (now() AT TIME ZONE $2)::date - 6
+		GROUP BY 1`, partnerID, loc.String())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	byDay := map[string]int{}
+	tips := map[string]float64{}
 	for rows.Next() {
 		var d time.Time
 		var n int
-		if err := rows.Scan(&d, &n); err != nil {
+		var t float64
+		if err := rows.Scan(&d, &n, &t); err != nil {
 			return nil, err
 		}
 		byDay[d.Format("2006-01-02")] = n
+		tips[d.Format("2006-01-02")] = t
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	now := time.Now()
+	now := time.Now().In(loc)
 	out := make([]DeliveryEarning, 0, 7)
 	for i := 6; i >= 0; i-- {
 		d := now.AddDate(0, 0, -i)
+		key := d.Format("2006-01-02")
 		out = append(out, DeliveryEarning{
 			Day:    d.Format("Mon"),
-			Amount: float64(byDay[d.Format("2006-01-02")]) * deliveryFeePerTrip,
+			Amount: float64(byDay[key]) * deliveryFeePerTrip,
+			Tips:   math.Round(tips[key]*100) / 100,
 		})
 	}
 	return out, nil
@@ -333,14 +350,22 @@ func (r *DeliveryAnalyticsRepository) Recommendations(ctx context.Context, partn
 	return out, nil
 }
 
-// PayoutSummary returns the partner's pending payout (lifetime delivered trips ×
-// fee, plus the rewards their fleet gave them), dated to the next
-// reconciliation run.
+// PayoutSummary returns the partner's pending payout (delivered trips since
+// their fleet's last weekly statement × fee, plus the rewards their fleet
+// gave them), dated to the next reconciliation run.
 func (r *DeliveryAnalyticsRepository) PayoutSummary(ctx context.Context, partnerID string) (TripsPayoutSummary, error) {
+	// Trips no weekly statement of the rider's fleet has covered yet: it
+	// counted every trip ever, so "next payout" kept growing after paydays.
 	var trips int
 	if err := r.db.QueryRow(ctx, `
-		SELECT count(*) FROM orders
-		WHERE delivery_person_id = $1 AND lower(status) = 'delivered'`, partnerID).Scan(&trips); err != nil {
+		WITH since AS (
+		  SELECT coalesce(max(s.week_start) + 7, '1970-01-01'::date)::timestamp AS t
+		  FROM payout_statements s JOIN delivery_profiles dp ON s.partner_type = 'fleet' AND s.partner_id = dp.vendor_id
+		  WHERE dp.user_id = $1)
+		SELECT count(*) FROM orders o, since
+		WHERE o.delivery_person_id = $1 AND lower(o.status) = 'delivered'
+		  AND coalesce((SELECT max(e.timestamp) FROM delivery_trace_events e WHERE e.order_id = o.id AND e.status = 'delivered'),
+		               o.status_changed_on, o.last_updated_on) >= since.t`, partnerID).Scan(&trips); err != nil {
 		return TripsPayoutSummary{}, err
 	}
 	tripsAmount := float64(trips) * deliveryFeePerTrip

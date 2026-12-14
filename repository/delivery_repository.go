@@ -71,12 +71,19 @@ func (r *DeliveryRepository) GetProfileByUserID(ctx context.Context, userID stri
 	// rider's entire profile surface answered "Delivery profile not found"
 	// even with a perfectly good row in the table.
 	query := `
-		SELECT id, user_id, name, phone, city, vehicle_type, vehicle_number,
-			license_number, kyc_status, kyc_documents, rating, total_trips,
-			is_online, current_lat, current_lng, last_location_update,
-			vendor_id, is_active, created_on, last_updated_on
-		FROM delivery_profiles
-		WHERE user_id = $1`
+		SELECT dp.id, dp.user_id, dp.name, dp.phone, dp.city, dp.vehicle_type, dp.vehicle_number,
+			dp.license_number, dp.kyc_status, dp.kyc_documents,
+			-- From customers' ratings and delivered orders, as the fleet and
+			-- Trdin see them: the stored columns were never updated, so the
+			-- rider's own profile said "No ratings yet" after being rated.
+			coalesce((SELECT round(avg(r.rating)::numeric, 1) FROM ratings r
+			          WHERE r.entity_type = 'delivery' AND r.entity_id = dp.user_id), dp.rating, 0),
+			(SELECT count(*)::int FROM orders o
+			  WHERE o.delivery_person_id = dp.user_id AND lower(o.status) = 'delivered'),
+			dp.is_online, dp.current_lat, dp.current_lng, dp.last_location_update,
+			dp.vendor_id, dp.is_active, dp.created_on, dp.last_updated_on
+		FROM delivery_profiles dp
+		WHERE dp.user_id = $1`
 
 	var profile models.DeliveryProfile
 	err := r.db.QueryRow(ctx, query, userID).Scan(

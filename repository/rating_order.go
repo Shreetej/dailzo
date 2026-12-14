@@ -89,5 +89,32 @@ func (r *RatingRepository) RateOrder(ctx context.Context, userID, orderID, kind 
 	if err != nil {
 		return "", fmt.Errorf("save rating: %w", err)
 	}
+	if err := r.refreshAverage(ctx, entityType, entityID); err != nil {
+		return "", err
+	}
 	return id, nil
+}
+
+// refreshAverage stores the rated store's or rider's average again. Nothing
+// updated it, so the customer app showed a rated restaurant as "★ 0" and the
+// rider's profile said "No ratings yet".
+func (r *RatingRepository) refreshAverage(ctx context.Context, entityType, entityID string) error {
+	const avg = `(SELECT round(avg(rating)::numeric, 1) FROM ratings WHERE entity_type = $1 AND trim(entity_id) = trim($2))`
+	var q string
+	switch entityType {
+	case "restaurant":
+		q = `UPDATE restaurants SET rating = ` + avg + `,
+		       total_ratings = (SELECT count(*) FROM ratings WHERE entity_type = $1 AND trim(entity_id) = trim($2))
+		     WHERE trim(id) = trim($2)`
+	case "grocery":
+		q = `UPDATE grocery_profiles SET rating = ` + avg + ` WHERE trim(id) = trim($2)`
+	case "delivery":
+		q = `UPDATE delivery_profiles SET rating = ` + avg + ` WHERE trim(user_id) = trim($2)`
+	default:
+		return nil
+	}
+	if _, err := r.db.Exec(ctx, q, entityType, entityID); err != nil {
+		return fmt.Errorf("update %s rating: %w", entityType, err)
+	}
+	return nil
 }

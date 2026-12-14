@@ -230,8 +230,10 @@ func (s *Server) PostDeliveryAvailableClaim(c *fiber.Ctx) error {
 	case err != nil:
 		return response.InternalError(c, "Failed to claim order")
 	}
+	// Not claimed: another rider took it, or it was cancelled or isn't ready
+	// any more. It used to say "claimed by another partner" every time.
 	if !claimed {
-		return response.Conflict(c, "This order was already claimed by another partner")
+		return response.Error(c, fiber.StatusConflict, "ORDER_TAKEN", "this order isn't available to take any more")
 	}
 
 	return response.Success(c, fiber.Map{

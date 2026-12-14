@@ -158,6 +158,10 @@ func (c *StorefrontController) AddCartItem(ctx *fiber.Ctx) error {
 	if errors.Is(err, repository.ErrBadVariant) {
 		return response.Error(ctx, fiber.StatusBadRequest, "BAD_VARIANT", err.Error())
 	}
+	var choices *repository.BadChoicesError
+	if errors.As(err, &choices) {
+		return response.Error(ctx, fiber.StatusBadRequest, "OPTIONS_INVALID", choices.Error())
+	}
 	if err != nil {
 		log.Printf("add to cart %s: %v", body.ProductID, err)
 		return response.InternalError(ctx, "could not add to cart")
