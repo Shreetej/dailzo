@@ -403,6 +403,7 @@ func main() {
 	v1.Get("/marketing/ads", marketingController.GetAdCampaigns)
 	v1.Post("/marketing/ads", jwtHandler, marketingController.CreateAdCampaign)
 	v1.Post("/marketing/ads/:id/stop", jwtHandler, marketingController.StopAdCampaign)
+	v1.Post("/marketing/ads/:id/tap", jwtHandler, marketingController.TapAd)
 	v1.Post("/marketing/ads/:id/pause", jwtHandler, marketingController.PauseAdCampaign)
 	v1.Post("/marketing/ads/:id/resume", jwtHandler, marketingController.ResumeAdCampaign)
 	v1.Get("/marketing/ads/packs", marketingController.GetAdPacks)
@@ -433,6 +434,11 @@ func main() {
 	// computing fees or VAT themselves.
 	v1.Get("/config/billing", storefrontController.GetBillingConfig)
 	v1.Get("/admin/billing-config", jwtHandler, middleware.AdminOnly(), storefrontController.ListBillingConfigs)
+	deliveryAreaController := controllers.NewDeliveryAreaController(repository.NewDeliveryAreaRepository(db.DB))
+	v1.Get("/admin/delivery-areas", jwtHandler, middleware.AdminOnly(), deliveryAreaController.Get)
+	v1.Put("/admin/delivery-areas/countries/:region", jwtHandler, middleware.AdminOnly(), deliveryAreaController.SetCountry)
+	v1.Put("/admin/delivery-areas/stores/:id", jwtHandler, middleware.AdminOnly(), deliveryAreaController.SetStore)
+	v1.Post("/admin/delivery-areas/stores/:id/ask-pin", jwtHandler, middleware.AdminOnly(), deliveryAreaController.AskForPin)
 	v1.Put("/admin/billing-config/:region", jwtHandler, middleware.AdminOnly(), storefrontController.UpdateBillingConfig)
 	v1.Get("/cart/quote", jwtHandler, storefrontController.GetCartQuote)
 	// Prices the lines the client is displaying, so the bill can't disagree

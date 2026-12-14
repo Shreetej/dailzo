@@ -77,7 +77,7 @@ VALUES ($1, 'QA Hours Grill', 'Riyadh', $2, true, '12:00', '23:00')`, rest, cook
 VALUES ($1, $2, 'QA Night Mart', 'Owner', '5550099', true, '18:00-02:00')`, mart, grocer)
 	exec(`INSERT INTO food_products (id, name, type, price, kind, created_by, restaurant_id) VALUES ($1, 'QA Burger', 'veg', 20, 'food', $2, $3)`,
 		dish, cook, rest)
-	exec(`INSERT INTO food_products (id, name, type, price, kind, created_by, outlet_id) VALUES ($1, 'QA Milk', 'veg', 5, 'grocery', $2, $3)`,
+	exec(`INSERT INTO food_products (id, name, type, price, kind, created_by, outlet_id, stock_quantity) VALUES ($1, 'QA Milk', 'veg', 5, 'grocery', $2, $3, 20)`,
 		milk, grocer, mart)
 
 	loc := models.MarketLocation()

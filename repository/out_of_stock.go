@@ -150,6 +150,10 @@ func (r *OrderControlRepository) AskOutOfStock(ctx context.Context, storeUserID,
 		orderID, goneJSON, q.Total); err != nil {
 		return StockAsk{}, fmt.Errorf("item ran out: %w", err)
 	}
+	// The store has none left: customers stop seeing them as in stock.
+	if err := soldOut(ctx, tx, gone); err != nil {
+		return StockAsk{}, err
+	}
 	for _, id := range gone {
 		if _, err := tx.Exec(ctx, `INSERT INTO order_out_of_stock_items (order_id, product_id, created_by) VALUES ($1, $2, $3)
 ON CONFLICT (order_id, product_id) DO NOTHING`, orderID, id, storeUserID); err != nil {
@@ -248,6 +252,9 @@ WHERE order_id = $1 AND status NOT IN ('delivered', 'cancelled')`, orderID); err
 			return fmt.Errorf("cancel order: %w", err)
 		}
 		if err := settleCancelledMoney(ctx, tx, orderID); err != nil {
+			return err
+		}
+		if err := returnStock(ctx, tx, orderID); err != nil {
 			return err
 		}
 		if err := logOrder(ctx, tx, orderID, "out_of_stock_cancelled", actor, names); err != nil {

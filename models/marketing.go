@@ -48,7 +48,40 @@ type AdCampaign struct {
 	EndDate    string `json:"end_date"`
 	BudgetLine string `json:"budget_line"`
 	Clicks     int    `json:"clicks"`
-	Spend      int    `json:"spend"`
+	// Spend is the whole-riyal spend older apps read; SpendAmount is exact.
+	Spend       int     `json:"spend"`
+	SpendAmount float64 `json:"spend_amount"`
+	// MaxClicks is the taps bought: the ad ends once they are used. nil when
+	// unknown (shown until its last day).
+	MaxClicks *int `json:"max_clicks,omitempty"`
+	// Slots are the times of day it shows (AdSlots); empty = all day.
+	Slots []string `json:"slots"`
+	// Read-only, for the customer app: the store the ad is for.
+	StoreKind  string `json:"store_kind,omitempty"` // restaurant | grocery
+	StoreName  string `json:"store_name,omitempty"`
+	StoreImage string `json:"store_image,omitempty"`
+}
+
+// AdSlots are the times of day an ad can show, in the market's time zone:
+// [from, to) hours. "At meal times" is lunch and dinner.
+var AdSlots = map[string][2]int{
+	"breakfast": {6, 11},
+	"lunch":     {12, 15},
+	"snacks":    {15, 19},
+	"dinner":    {19, 23},
+}
+
+// AdShowsAt reports whether an ad with these slots shows at hour h (0–23).
+func AdShowsAt(slots []string, h int) bool {
+	if len(slots) == 0 {
+		return true
+	}
+	for _, s := range slots {
+		if w, ok := AdSlots[s]; ok && h >= w[0] && h < w[1] {
+			return true
+		}
+	}
+	return false
 }
 
 // AdPack is a predefined quick-setup campaign pack.

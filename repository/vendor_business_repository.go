@@ -46,6 +46,10 @@ type BusinessProfile struct {
 	Address     string `json:"address,omitempty"`
 	StoreSize   string `json:"store_size,omitempty"`
 	ServiceArea string `json:"service_area,omitempty"`
+	// The store's door on the map; nil until it is placed. Customers further
+	// than the store delivers don't see it.
+	Lat *float64 `json:"lat"`
+	Lng *float64 `json:"lng"`
 }
 
 // BusinessChanges are the profile fields a partner may change themselves.
@@ -61,6 +65,9 @@ type BusinessChanges struct {
 	// Grocery stores only.
 	StoreSize   *string `json:"store_size"`
 	ServiceArea *string `json:"service_area"`
+	// The map pin; both or neither.
+	Lat *float64 `json:"lat"`
+	Lng *float64 `json:"lng"`
 }
 
 var (
@@ -104,6 +111,12 @@ func (c BusinessChanges) validate() error {
 	if c.ImagePath != nil && len(*c.ImagePath) > 300 {
 		return fmt.Errorf("%w: photo path", ErrInvalidBusiness)
 	}
+	if (c.Lat == nil) != (c.Lng == nil) {
+		return fmt.Errorf("%w: map pin needs both latitude and longitude", ErrInvalidBusiness)
+	}
+	if c.Lat != nil && (*c.Lat < -90 || *c.Lat > 90 || *c.Lng < -180 || *c.Lng > 180 || (*c.Lat == 0 && *c.Lng == 0)) {
+		return fmt.Errorf("%w: map pin", ErrInvalidBusiness)
+	}
 	return nil
 }
 
@@ -122,7 +135,7 @@ func (r *RegistrationRepository) MyBusiness(ctx context.Context, userID string) 
 SELECT rs.id, rs.name, coalesce(rs.cuisines,''), coalesce(rs.delivery_time,''), coalesce(rs.image_path,''),
        coalesce(rs.rating,0)::float8, coalesce(rs.total_ratings,0), coalesce(rs.kyc_status,''),
        coalesce(rs.bank_details,'{}'::jsonb), coalesce(rs.commission_rate,0)::float8, rs.created_on,
-       coalesce(rs.phone_number,''), coalesce(rs.email,''),
+       coalesce(rs.phone_number,''), coalesce(rs.email,''), rs.latitude, rs.longitude,
        coalesce((SELECT vr.payload FROM vendor_registrations vr WHERE vr.user_id = $1), '{}'::jsonb),
        coalesce((SELECT jsonb_build_object('bank_name', rr.payload->>'bank_name',
                                            'account_number', rr.payload->>'bank_account_number')
@@ -130,7 +143,7 @@ SELECT rs.id, rs.name, coalesce(rs.cuisines,''), coalesce(rs.delivery_time,''), 
 FROM restaurants rs WHERE trim(rs.created_by) = trim($1)
 ORDER BY rs.created_on LIMIT 1`, userID).Scan(
 		&b.ID, &b.Name, &cuisines, &b.DeliveryTime, &b.ImagePath, &b.Rating, &b.TotalRatings, &b.KYCStatus,
-		&bank, &b.CommissionPct, &b.Since, &phone, &email, &payload, &regBank)
+		&bank, &b.CommissionPct, &b.Since, &phone, &email, &b.Lat, &b.Lng, &payload, &regBank)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// No restaurant: a grocery store has the same page.
 		return r.myGrocery(ctx, userID)
@@ -221,8 +234,9 @@ func (r *RegistrationRepository) UpdateMyBusiness(ctx context.Context, userID st
 	if _, err := tx.Exec(ctx, `
 UPDATE restaurants SET cuisines = coalesce($2, cuisines), delivery_time = coalesce($3, delivery_time),
        image_path = coalesce($4, image_path), phone_number = coalesce($5, phone_number),
+       latitude = coalesce($7, latitude), longitude = coalesce($8, longitude),
        last_updated_on = now(), last_modified_by = $6
-WHERE id = $1`, id, cuisines, trim(c.DeliveryTime), trim(c.ImagePath), trim(c.Phone), userID); err != nil {
+WHERE id = $1`, id, cuisines, trim(c.DeliveryTime), trim(c.ImagePath), trim(c.Phone), userID, c.Lat, c.Lng); err != nil {
 		return fmt.Errorf("update business: %w", err)
 	}
 
@@ -264,13 +278,13 @@ SELECT g.id, coalesce(g.store_name, ''), coalesce(g.store_type, ''), coalesce(g.
        coalesce(g.kyc_status, ''), coalesce(g.bank_details, '{}'::jsonb), coalesce(g.commission_rate, 15)::float8,
        g.created_on, coalesce(g.owner_name, ''), coalesce(g.phone, ''), coalesce(g.email, ''),
        coalesce(g.city, ''), coalesce(g.pincode, ''), coalesce(g.address, ''), coalesce(g.store_size, ''),
-       coalesce(g.service_area, ''),
+       coalesce(g.service_area, ''), g.latitude, g.longitude,
        (SELECT count(*)::int FROM ratings rt JOIN orders o ON o.id = rt.order_id
          WHERE o.outlet_id = g.id AND rt.entity_type IN ('restaurant', 'grocery', 'store'))
 FROM grocery_profiles g WHERE trim(g.user_id) = trim($1)
 ORDER BY g.created_on LIMIT 1`, userID).Scan(
 		&b.ID, &b.Name, &b.Type, &b.Rating, &b.KYCStatus, &bank, &b.CommissionPct, &b.Since, &b.OwnerName,
-		&b.Phone, &b.Email, &b.City, &b.Pincode, &b.Address, &b.StoreSize, &b.ServiceArea, &b.TotalRatings)
+		&b.Phone, &b.Email, &b.City, &b.Pincode, &b.Address, &b.StoreSize, &b.ServiceArea, &b.Lat, &b.Lng, &b.TotalRatings)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrBusinessNotFound
 	}
@@ -316,8 +330,9 @@ func (r *RegistrationRepository) updateGrocery(ctx context.Context, tx pgx.Tx, u
 	tag, err := tx.Exec(ctx, `
 UPDATE grocery_profiles SET store_type = coalesce($2, store_type), store_size = coalesce($3, store_size),
        service_area = coalesce($4, service_area), phone = coalesce($5, phone), city = coalesce($6, city),
-       pincode = coalesce($7, pincode), last_updated_on = now(), last_modified_by = $1
-WHERE trim(user_id) = trim($1)`, userID, c.Type, c.StoreSize, area, trim(c.Phone), trim(c.City), trim(c.Pincode))
+       pincode = coalesce($7, pincode), latitude = coalesce($8, latitude), longitude = coalesce($9, longitude),
+       last_updated_on = now(), last_modified_by = $1
+WHERE trim(user_id) = trim($1)`, userID, c.Type, c.StoreSize, area, trim(c.Phone), trim(c.City), trim(c.Pincode), c.Lat, c.Lng)
 	if err != nil {
 		return fmt.Errorf("update grocery store: %w", err)
 	}

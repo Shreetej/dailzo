@@ -56,6 +56,9 @@ WHERE order_id = $1 AND status NOT IN ('delivered', 'cancelled')`, orderID); err
 	if err := settleCancelledMoney(ctx, tx, orderID); err != nil {
 		return err
 	}
+	if err := returnStock(ctx, tx, orderID); err != nil {
+		return err
+	}
 	if paid > 0 {
 		if _, err := tx.Exec(ctx, `INSERT INTO refunds (id, user_id, amount, reason, status, refund_date, created_on,
   last_updated_on, order_id, origin, method, paid_by, payer_id, decided_by, decided_on)

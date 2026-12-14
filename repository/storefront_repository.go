@@ -135,6 +135,8 @@ func (r *StorefrontRepository) GetProducts(ctx context.Context, categoryID, outl
 		p["store_open"] = s.Open
 		p["store_closed_reason"] = s.ClosedReason
 		p["store_opens_at"] = s.OpensAt
+		// Only grocery stores count stock; a dish is in while it's on.
+		p["in_stock"] = p["kind"] != "grocery" || toInt(p["stock_quantity"]) > 0
 	}
 	return products, nil
 }
@@ -517,6 +519,15 @@ func (r *StorefrontRepository) AddCartItem(
 		return "", err
 	}
 
+	// A grocery item can't go past what the store has left.
+	have, err := inCartQty(ctx, r.db, userID, productID, "")
+	if err != nil {
+		return "", err
+	}
+	if err := checkStock(ctx, r.db, productID, have+qty); err != nil {
+		return "", err
+	}
+
 	if cartType == "food" {
 		if other, err := r.otherCartRestaurant(ctx, userID, productID); err != nil {
 			return "", err
@@ -562,6 +573,21 @@ func canonicalOptionIDsJSON(ids []string) (string, error) {
 func (r *StorefrontRepository) SetCartItemQty(ctx context.Context, userID, itemID string, qty int) error {
 	if qty <= 0 {
 		return r.DeleteCartItem(ctx, userID, itemID)
+	}
+	var productID string
+	err := r.db.QueryRow(ctx, `SELECT product_id FROM cart_items WHERE id = $1 AND user_id = $2`, itemID, userID).Scan(&productID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrCartItemNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("read cart item: %w", err)
+	}
+	others, err := inCartQty(ctx, r.db, userID, productID, itemID)
+	if err != nil {
+		return err
+	}
+	if err := checkStock(ctx, r.db, productID, others+qty); err != nil {
+		return err
 	}
 	tag, err := r.db.Exec(ctx,
 		`UPDATE cart_items SET quantity = $2, last_updated_on = $3 WHERE id = $1 AND user_id = $4`,
@@ -883,6 +909,11 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 		dropLat, dropLng = &la, &ln
 	}
 
+	// Every store in the cart must deliver to the address's pin.
+	if err := checkReach(ctx, tx, cartVendorIDs, dropLat, dropLng); err != nil {
+		return nil, err
+	}
+
 	// The apps send every cart as "mixed". The order keeps what it really
 	// holds, so the customer's grocery orders are filed as groceries.
 	orderType := cartType
@@ -914,15 +945,10 @@ func (r *StorefrontRepository) Checkout(ctx context.Context, userID string, meta
 		}
 	}
 
-	// Take the ordered amounts off the stock (only products that count it).
-	for _, line := range cart {
-		pid, _ := line["product_id"].(string)
-		qty := toInt(line["quantity"])
-		if _, err := tx.Exec(ctx,
-			`UPDATE food_products SET stock_quantity = GREATEST(stock_quantity - $2, 0)
-			 WHERE id = $1 AND stock_quantity IS NOT NULL`, pid, qty); err != nil {
-			return nil, fmt.Errorf("update stock of %s: %w", pid, err)
-		}
+	// Take the grocery items off the stock; one that ran out since it went
+	// in the cart stops the order.
+	if err := takeStock(ctx, tx, cart); err != nil {
+		return nil, err
 	}
 
 	// Clear exactly what was just ordered — both types for a mixed order.

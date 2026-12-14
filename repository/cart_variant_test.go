@@ -26,7 +26,7 @@ func TestAddCartItemVariantMustBeTheProducts(t *testing.T) {
 	if err := pool.QueryRow(ctx, `
 		SELECT trim(a.id), trim(b.id) FROM food_products a
 		JOIN food_products b ON b.restaurant_id = a.restaurant_id AND b.id <> a.id
-		WHERE a.restaurant_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM product_option_groups g WHERE trim(g.product_id) = trim(a.id) AND g.is_required AND g.is_active AND g.removed_at IS NULL) LIMIT 1`).Scan(&dish, &otherDish); err != nil {
+		WHERE a.kind = 'food' AND btrim(coalesce(a.restaurant_id, '')) <> '' AND NOT EXISTS (SELECT 1 FROM product_option_groups g WHERE trim(g.product_id) = trim(a.id) AND g.is_required AND g.is_active AND g.removed_at IS NULL) LIMIT 1`).Scan(&dish, &otherDish); err != nil {
 		t.Skipf("need two dishes from one restaurant: %v", err)
 	}
 	own, cheap, off := GetIdToRecord("VAR"), GetIdToRecord("VAR"), GetIdToRecord("VAR")

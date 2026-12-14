@@ -68,7 +68,8 @@ func (c *StorefrontController) GetCategories(ctx *fiber.Ctx) error {
 	return response.Success(ctx, cats)
 }
 
-// GET /catalog/products?category_id=&outlet_id=&restaurant_id=&q=
+// GET /catalog/products?category_id=&outlet_id=&restaurant_id=&q=&lat=&lng=
+// With the customer's pin, each product says whether its store delivers there.
 func (c *StorefrontController) GetProducts(ctx *fiber.Ctx) error {
 	products, err := c.repo.GetProducts(ctx.Context(),
 		ctx.Query("category_id"), ctx.Query("outlet_id"),
@@ -76,17 +77,41 @@ func (c *StorefrontController) GetProducts(ctx *fiber.Ctx) error {
 	if err != nil {
 		return response.InternalError(ctx, "could not fetch products")
 	}
+	if lat, lng := pinQuery(ctx); lat != nil {
+		if err := c.repo.AnnotateReach(ctx.Context(), products, lat, lng, "restaurant_id", "outlet_id"); err != nil {
+			log.Printf("products reach: %v", err)
+			return response.InternalError(ctx, "could not fetch products")
+		}
+	}
 	c.trans.LocalizeMaps(ctx.Context(), "product", i18n.ParseLang(ctx.Get("Accept-Language")), products, "name", "description")
 	return response.Success(ctx, products)
 }
 
-// GET /catalog/restaurants
+// GET /catalog/restaurants?lat=&lng=
+// With the customer's pin, each says how far it is and whether it delivers there.
 func (c *StorefrontController) GetRestaurants(ctx *fiber.Ctx) error {
 	restaurants, err := c.repo.GetRestaurants(ctx.Context())
 	if err != nil {
 		return response.InternalError(ctx, "could not fetch restaurants")
 	}
+	if lat, lng := pinQuery(ctx); lat != nil {
+		if err := c.repo.AnnotateReach(ctx.Context(), restaurants, lat, lng, "id"); err != nil {
+			log.Printf("restaurants reach: %v", err)
+			return response.InternalError(ctx, "could not fetch restaurants")
+		}
+	}
 	return response.Success(ctx, restaurants)
+}
+
+// pinQuery reads the customer's map pin from ?lat=&lng=; nil, nil when
+// either is missing or not a real place.
+func pinQuery(ctx *fiber.Ctx) (*float64, *float64) {
+	lat, err1 := strconv.ParseFloat(ctx.Query("lat"), 64)
+	lng, err2 := strconv.ParseFloat(ctx.Query("lng"), 64)
+	if err1 != nil || err2 != nil || lat < -90 || lat > 90 || lng < -180 || lng > 180 || (lat == 0 && lng == 0) {
+		return nil, nil
+	}
+	return &lat, &lng
 }
 
 // GET /catalog/popular?days=30&limit=10
@@ -162,6 +187,9 @@ func (c *StorefrontController) AddCartItem(ctx *fiber.Ctx) error {
 	if errors.As(err, &choices) {
 		return response.Error(ctx, fiber.StatusBadRequest, "OPTIONS_INVALID", choices.Error())
 	}
+	if gone := outOfStock(ctx, err); gone != nil {
+		return gone
+	}
 	if err != nil {
 		log.Printf("add to cart %s: %v", body.ProductID, err)
 		return response.InternalError(ctx, "could not add to cart")
@@ -186,6 +214,9 @@ func (c *StorefrontController) UpdateCartItem(ctx *fiber.Ctx) error {
 	if err := c.repo.SetCartItemQty(ctx.Context(), userID(ctx), ctx.Params("id"), body.Quantity); err != nil {
 		if errors.Is(err, repository.ErrCartItemNotFound) {
 			return response.NotFound(ctx, err.Error())
+		}
+		if gone := outOfStock(ctx, err); gone != nil {
+			return gone
 		}
 		log.Printf("cart item %s: %v", ctx.Params("id"), err)
 		return response.InternalError(ctx, "could not update cart item")
@@ -254,9 +285,19 @@ func (c *StorefrontController) CreateOrder(ctx *fiber.Ctx) error {
 		if errors.Is(err, repository.ErrCartManyRestaurants) {
 			return response.Error(ctx, fiber.StatusConflict, "CART_MANY_RESTAURANTS", "order from one restaurant at a time")
 		}
+		if gone := outOfStock(ctx, err); gone != nil {
+			return gone
+		}
 		var closed *repository.StoreClosedError
 		if errors.As(err, &closed) {
 			return storeClosed(ctx, closed)
+		}
+		var far *repository.OutOfAreaError
+		if errors.As(err, &far) {
+			return response.ErrorWithDetails(ctx, fiber.StatusConflict, "OUT_OF_AREA", far.Error(), []response.ErrorDetail{
+				{Field: "store", Message: far.Store},
+				{Field: "distance_km", Message: strconv.FormatFloat(far.DistanceKm, 'f', 1, 64)},
+				{Field: "radius_km", Message: strconv.FormatFloat(far.RadiusKm, 'f', 1, 64)}})
 		}
 		if errors.Is(err, repository.ErrStoreNotAvailable) {
 			return response.Error(ctx, fiber.StatusConflict, "STORE_NOT_TAKING_ORDERS", "this store isn't taking orders right now")
@@ -777,6 +818,17 @@ func (c *StorefrontController) checkPickupPhoto(ctx *fiber.Ctx, orderID, riderID
 
 // storeClosed answers 409 STORE_CLOSED, with why (switched_off or hours) and,
 // for hours, when ordering opens (HH:MM) in the details.
+// outOfStock answers 409 OUT_OF_STOCK when err is a grocery item with too
+// few left, with how many there are; nil for any other error.
+func outOfStock(ctx *fiber.Ctx, err error) error {
+	var gone *repository.OutOfStockError
+	if !errors.As(err, &gone) {
+		return nil
+	}
+	return response.ErrorWithDetails(ctx, fiber.StatusConflict, "OUT_OF_STOCK", gone.Error(), []response.ErrorDetail{
+		{Field: "item", Message: gone.Item}, {Field: "left", Message: strconv.Itoa(gone.Left)}})
+}
+
 func storeClosed(ctx *fiber.Ctx, e *repository.StoreClosedError) error {
 	return response.ErrorWithDetails(ctx, fiber.StatusConflict, "STORE_CLOSED", e.Error(), []response.ErrorDetail{
 		{Field: "store", Message: e.Store}, {Field: "closed_reason", Message: e.ClosedReason}, {Field: "opens_at", Message: e.OpensAt}})

@@ -858,6 +858,9 @@ WHERE order_id = $1 AND status NOT IN ('delivered', 'cancelled')`, orderID); err
 	if err := settleCancelledMoney(ctx, tx, orderID); err != nil {
 		return err
 	}
+	if err := returnStock(ctx, tx, orderID); err != nil {
+		return err
+	}
 	if refund > 0 {
 		if _, err := tx.Exec(ctx, `INSERT INTO refunds (id, user_id, amount, reason, status, refund_date, created_on,
   last_updated_on, created_by, order_id, origin, method, paid_by, payer_id, decided_by, decided_on)
@@ -1148,6 +1151,9 @@ func (r *OrderControlRepository) autoCancel(ctx context.Context, orderID string,
 		return fmt.Errorf("cancel order: %w", err)
 	}
 	if err := settleCancelledMoney(ctx, tx, orderID); err != nil {
+		return err
+	}
+	if err := returnStock(ctx, tx, orderID); err != nil {
 		return err
 	}
 	if paid > 0 {

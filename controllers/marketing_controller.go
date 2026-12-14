@@ -148,24 +148,37 @@ func (c *MarketingController) CreateDiscount(ctx *fiber.Ctx) error {
 	return response.Created(ctx, created)
 }
 
-// GET /marketing/ads
+// GET /marketing/ads — the ads customers see now, with the store each is
+// for. Cost, spend and taps are the store's own business (see
+// /vendor/marketing/ads).
 func (c *MarketingController) GetAdCampaigns(ctx *fiber.Ctx) error {
-	ads, err := c.repo.GetAdCampaigns(ctx.Context(), "")
+	ads, err := c.repo.PublicAds(ctx.Context(), time.Now())
 	if err != nil {
+		log.Printf("public ads: %v", err)
 		return response.InternalError(ctx, "could not fetch ad campaigns")
 	}
-	// Public: running campaigns without their cost, spend or clicks, which
-	// are the store's own business (see /vendor/marketing/ads).
-	today := time.Now().In(models.MarketLocation()).Format("2006-01-02")
-	out := ads[:0]
-	for _, a := range ads {
-		if a.Status != "active" || !repository.AdRunsOn(a, today) {
-			continue
+	// With the customer's pin (?lat=&lng=), only stores that deliver there.
+	if lat, lng := pinQuery(ctx); lat != nil {
+		if ads, err = c.repo.AdsReaching(ctx.Context(), ads, *lat, *lng); err != nil {
+			log.Printf("public ads: %v", err)
+			return response.InternalError(ctx, "could not fetch ad campaigns")
 		}
-		a.Cpc, a.BudgetLine, a.Clicks, a.Spend = 0, "", 0, 0
-		out = append(out, a)
 	}
-	return response.Success(ctx, out)
+	return response.Success(ctx, ads)
+}
+
+// POST /marketing/ads/:id/tap — a customer tapped the ad. Charged once per
+// customer per ad per day; counted says whether this tap was.
+func (c *MarketingController) TapAd(ctx *fiber.Ctx) error {
+	counted, err := c.repo.TapAd(ctx.Context(), ctx.Params("id"), userID(ctx), time.Now())
+	if errors.Is(err, repository.ErrAdNotShowing) {
+		return response.Error(ctx, fiber.StatusConflict, "AD_NOT_SHOWING", err.Error())
+	}
+	if err != nil {
+		log.Printf("tap ad %s: %v", ctx.Params("id"), err)
+		return response.InternalError(ctx, "could not count the tap")
+	}
+	return response.Success(ctx, fiber.Map{"counted": counted})
 }
 
 // POST /marketing/ads
@@ -195,7 +208,11 @@ func (c *MarketingController) CreateAdCampaign(ctx *fiber.Ctx) error {
 	}
 
 	created, err := c.repo.CreateAdCampaign(ctx.Context(), campaign)
+	if errors.Is(err, repository.ErrBadSlot) {
+		return response.Error(ctx, fiber.StatusBadRequest, "BAD_SLOT", err.Error())
+	}
 	if err != nil {
+		log.Printf("create ad: %v", err)
 		return response.InternalError(ctx, "could not create ad campaign")
 	}
 	return response.Created(ctx, created)

@@ -113,16 +113,13 @@ func (r *MarketingRepository) CreateDiscount(ctx context.Context, d models.Disco
 
 // ownerID: as for GetDiscounts.
 func (r *MarketingRepository) GetAdCampaigns(ctx context.Context, ownerID string) ([]models.AdCampaign, error) {
-	query := `SELECT id, restaurant_id, kind, name, status, cpc, target_customers,
-	                 timeslot, outlet_ids, start_date, duration_days, budget_line,
-	                 clicks, spend
-	          FROM ad_campaigns`
+	query := `SELECT ` + adCols + ` FROM ad_campaigns c`
 	args := []any{}
 	if ownerID != "" {
-		query += ` WHERE btrim(restaurant_id) IN (` + ownedStoresSQL + `)`
+		query += ` WHERE btrim(c.restaurant_id) IN (` + ownedStoresSQL + `)`
 		args = append(args, ownerID)
 	}
-	query += ` ORDER BY created_on DESC`
+	query += ` ORDER BY c.created_on DESC`
 
 	rows, err := r.db.Query(ctx, query, args...)
 	if err != nil {
@@ -132,15 +129,10 @@ func (r *MarketingRepository) GetAdCampaigns(ctx context.Context, ownerID string
 
 	ads := []models.AdCampaign{}
 	for rows.Next() {
-		var a models.AdCampaign
-		if err := rows.Scan(
-			&a.ID, &a.RestaurantID, &a.Kind, &a.Name, &a.Status, &a.Cpc,
-			&a.TargetCustomers, &a.Timeslot, &a.OutletIDs, &a.StartDate,
-			&a.DurationDays, &a.BudgetLine, &a.Clicks, &a.Spend,
-		); err != nil {
+		a, err := scanAd(rows)
+		if err != nil {
 			return nil, err
 		}
-		a.EndDate = adEndDate(a.StartDate, a.DurationDays)
 		ads = append(ads, a)
 	}
 	return ads, rows.Err()
@@ -157,17 +149,27 @@ func (r *MarketingRepository) CreateAdCampaign(ctx context.Context, a models.AdC
 	if a.OutletIDs == nil {
 		a.OutletIDs = []string{}
 	}
+	// Apps before max_clicks and slots: the taps bought are in the name,
+	// and the ad shows all day.
+	if a.MaxClicks == nil || *a.MaxClicks <= 0 {
+		a.MaxClicks = tapsFromText(a.Name, a.BudgetLine)
+	}
+	slots, err := cleanSlots(a.Slots)
+	if err != nil {
+		return a, err
+	}
+	a.Slots = slots
 
 	query := `INSERT INTO ad_campaigns
 	          (id, restaurant_id, kind, name, status, cpc, target_customers,
 	           timeslot, outlet_ids, start_date, duration_days, budget_line,
-	           clicks, spend, created_on, last_updated_on)
-	          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)`
+	           clicks, spend, created_on, last_updated_on, max_clicks, slots)
+	          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15, $16, $17)`
 
-	_, err := r.db.Exec(ctx, query,
+	_, err = r.db.Exec(ctx, query,
 		a.ID, a.RestaurantID, a.Kind, a.Name, a.Status, a.Cpc, a.TargetCustomers,
 		a.Timeslot, a.OutletIDs, a.StartDate, a.DurationDays, a.BudgetLine,
-		a.Clicks, a.Spend, time.Now(),
+		a.Clicks, a.Spend, time.Now(), a.MaxClicks, a.Slots,
 	)
 	a.EndDate = adEndDate(a.StartDate, a.DurationDays)
 	return a, err
